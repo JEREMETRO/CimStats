@@ -25,6 +25,33 @@ def test_loading_labels_keep_light_page_contrast_with_inherited_white_text(qt_ap
         window.close()
 
 
+@pytest.mark.parametrize('size', ((400, 320), (654, 519), (960, 680)))
+def test_loading_content_stays_centered_in_visible_area(qt_application, monkeypatch, size):
+    monkeypatch.setattr('stats_motion.animations_enabled', lambda: False)
+    window = QWidget()
+    window.resize(*size)
+    overlay = LoadingOverlay(window, lambda: None)
+    window.show()
+    try:
+        for stage in ('地图显示', '正在准备地图底图、统计图表与当前视角的完整画面'):
+            overlay.begin(stage)
+            overlay.update_progress(stage, 97)
+            qt_application.processEvents()
+            card = overlay.read.parentWidget()
+            assert overlay.rect().contains(card.geometry())
+            difference = card.geometry().center() - overlay.rect().center()
+            assert abs(difference.x()) <= 1 and abs(difference.y()) <= 1
+            ring = getattr(overlay, '_ring_host', overlay.ring)
+            for widget in (ring, overlay.read, overlay.percent, overlay.cancel_button):
+                position = widget.mapTo(overlay, widget.rect().center())
+                assert abs(position.x() - overlay.rect().center().x()) <= 1
+            read_top = overlay.read.mapTo(overlay, overlay.read.rect().topLeft()).y()
+            ring_bottom = ring.mapTo(overlay, ring.rect().bottomLeft()).y()
+            assert read_top - ring_bottom >= 8
+    finally:
+        window.close()
+
+
 class Background(QWidget):
     def __init__(self, parent):
         super().__init__(parent)

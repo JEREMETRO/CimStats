@@ -1,7 +1,7 @@
 """Content-centred progress for the existing parse worker."""
 from PySide6.QtCore import Qt, QEvent, QPoint, QRect, Signal, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QApplication, QFrame, QVBoxLayout, QHBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QVBoxLayout, QHBoxLayout, QSizePolicy, QWidget
 from qfluentwidgets import ProgressRing, PushButton
 import stats_motion
 from stats_elevation import _InputTransparentDecoration
@@ -169,14 +169,17 @@ class LoadingOverlay(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setObjectName('loadingOverlay')
         self.setStyleSheet(f'QFrame#loadingOverlay {{background: {PAGE_BG};}}')
-        root = QVBoxLayout(self); root.addStretch()
-        row = QHBoxLayout(); row.addStretch()
-        card = QWidget(self); card.setMinimumWidth(520); box = QVBoxLayout(card); box.setSpacing(12)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12); root.setSpacing(0); root.addStretch(1)
+        row = QHBoxLayout(); row.setContentsMargins(0, 0, 0, 0); row.setSpacing(0); row.addStretch()
+        card = QWidget(self); card.setMaximumWidth(520)
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        box = QVBoxLayout(card); box.setContentsMargins(0, 0, 0, 0); box.setSpacing(12)
         self.ring = ProgressRing(card); self.ring.setRange(0,100)
         self.ring.setValue(0)
         self.ring.setFixedSize(64,64); box.addWidget(self.ring,0,Qt.AlignmentFlag.AlignHCenter)
         self.read = caption_label('', card, secondary=False, size=FONT_SIZE_BODY)
-        self.read.setWordWrap(True); self.read.setMaximumWidth(480)
+        self.read.setWordWrap(True)
         self.read.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._estimated = False
         self.percent = caption_label('阶段进度：0%', card, size=FONT_SIZE_BODY)
@@ -184,7 +187,7 @@ class LoadingOverlay(QFrame):
         box.addWidget(self.read); box.addWidget(self.percent)
         self.cancel_button = PushButton('取消读取',card); self.cancel_button.clicked.connect(cancel)
         box.addWidget(self.cancel_button,0,Qt.AlignmentFlag.AlignHCenter)
-        row.addWidget(card); row.addStretch(); root.addLayout(row); root.addStretch()
+        row.addWidget(card, 1); row.addStretch(); root.addLayout(row); root.addStretch(1)
         parent.installEventFilter(self); self.hide()
         self.transition = _CoverFade(parent)
 
@@ -212,7 +215,12 @@ class LoadingOverlay(QFrame):
             self.transition.begin(snapshot)
 
     def update_progress(self, stage, percent=None, *, estimated=None):
-        self.read.setText(f'当前阶段：{stage}')
+        stage_text = f'当前阶段：{stage}'
+        if self.read.text() != stage_text:
+            self.read.setText(stage_text)
+            self.read.parentWidget().updateGeometry()
+            self.layout().invalidate()
+            self.layout().activate()
         # Stage/log updates preserve the last estimate, including cancellation
         # and chart preparation. Only begin resets the new task to zero.
         value = self.ring.value() if percent is None else percent
