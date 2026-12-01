@@ -1,11 +1,12 @@
 """Content-centred progress for the existing parse worker."""
 from PySide6.QtCore import Qt, QEvent, QPoint, QRect, Signal, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QHBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QVBoxLayout, QHBoxLayout, QWidget
 from qfluentwidgets import ProgressRing, PushButton
 import stats_motion
 from stats_elevation import _InputTransparentDecoration
-from stats_tokens import PAGE_BG
+from stats_tokens import PAGE_BG, FONT_SIZE_BODY
+from ui_kit import caption_label
 from shiboken6 import isValid
 from startup_readiness import FirstFrameGate
 
@@ -174,10 +175,12 @@ class LoadingOverlay(QFrame):
         self.ring = ProgressRing(card); self.ring.setRange(0,100)
         self.ring.setValue(0)
         self.ring.setFixedSize(64,64); box.addWidget(self.ring,0,Qt.AlignmentFlag.AlignHCenter)
-        self.read = QLabel('',card); self.read.setWordWrap(True); self.read.setMaximumWidth(480)
+        self.read = caption_label('', card, secondary=False, size=FONT_SIZE_BODY)
+        self.read.setWordWrap(True); self.read.setMaximumWidth(480)
         self.read.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._estimated = False
-        self.percent = QLabel('阶段进度：0%',card); self.percent.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.percent = caption_label('阶段进度：0%', card, size=FONT_SIZE_BODY)
+        self.percent.setAlignment(Qt.AlignmentFlag.AlignCenter)
         box.addWidget(self.read); box.addWidget(self.percent)
         self.cancel_button = PushButton('取消读取',card); self.cancel_button.clicked.connect(cancel)
         box.addWidget(self.cancel_button,0,Qt.AlignmentFlag.AlignHCenter)

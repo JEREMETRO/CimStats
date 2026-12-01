@@ -1,11 +1,28 @@
 """Loading cache must avoid static redraws while reflecting live changes."""
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QAbstractAnimation, Qt
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtWidgets import QWidget, QGraphicsOpacityEffect, QLabel, QPushButton
 from PySide6.QtTest import QTest
 from loading_overlay import _CoverFade, LoadingOverlay
-from stats_tokens import PAGE_BG
+from stats_tokens import PAGE_BG, TEXT_PRIMARY, TEXT_SECONDARY
+
+
+def test_loading_labels_keep_light_page_contrast_with_inherited_white_text(qt_application, monkeypatch):
+    monkeypatch.setattr('stats_motion.animations_enabled', lambda: False)
+    window = QWidget()
+    window.resize(654, 519)
+    window.setStyleSheet('QLabel { color: white; }')
+    overlay = LoadingOverlay(window, lambda: None)
+    window.show()
+    overlay.begin('地图显示')
+    overlay.update_progress('地图显示', 97)
+    qt_application.processEvents()
+    try:
+        assert overlay.read.palette().color(QPalette.ColorRole.WindowText) == QColor(TEXT_PRIMARY)
+        assert overlay.percent.palette().color(QPalette.ColorRole.WindowText) == QColor(TEXT_SECONDARY)
+    finally:
+        window.close()
 
 
 class Background(QWidget):
