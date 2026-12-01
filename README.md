@@ -4,9 +4,9 @@ Cities in Motion 2 存档统计工具，作者 **JEREMETRO**。支持单人和�
 
 ## 下载运行
 
-前往 [0.3.0 正式版](https://github.com/JEREMETRO/CimStats/releases/tag/v0.3.0)下载 `CimStats_x64_v0.3.0.exe`，双击运行，打开或拖入 `.save` 存档即可使用。既有正式版与 `Test` 预览版保留在 Releases 中。
+前往 [0.3.1 正式版](https://github.com/JEREMETRO/CimStats/releases/tag/v0.3.1)下载 `CimStats_x64_v0.3.1.exe`，双击运行，打开或拖入 `.save` 存档即可使用。既有正式版与 `Test` 预览版保留在 Releases 中。
 
-0.3.0 新增建筑路径规划、居民 OD 查看和线网班次范围筛选，复用地图底图缓存，并修复上下行及线路名称显示问题。详见[版本记录](CHANGELOG.md)。
+0.3.1 调整路径规划界面，新增起终点交换与纯步行信号等待估算，修复步行路径和站点定位，并改进地图与统计的并行准备。详见[版本记录](CHANGELOG.md)。
 
 - 系统：Windows 11 x64
 - 存档：Cities in Motion 2 v1.6.3 的 `.save` 文件
