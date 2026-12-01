@@ -34,6 +34,7 @@ SCRIPT_DATA = ('extract_runtime_data.py', 'patch_singleton_probe.py', 'build_lin
                'display_rules.py', 'save_container.py', 'app_paths.py', 'app_metadata.py', 'history_contract.py', 'parse_events.py')
 STATIC = ('data/map_assets.json', 'frontend/static/cimstats/map.svg', 'frontend/static/app.css', 'frontend/static/app.js', 'frontend/static/cimstats/home-decoration.svg',
           'frontend/templates/index.html')
+STATIC += ('data/planning-private-vehicles.json',)
 ICON_DIR = 'frontend/static/branding/cimstats/'
 ICON_NAMES = ('cimstats.ico', 'cimstats-symbol.svg', 'cimstats-symbol-16.svg', 'cimstats-symbol-20.svg', 'cimstats-symbol-24.svg',
               *[f'cimstats-{n}.png' for n in (16,20,24,32,40,48,64,96,128,256,512)])
@@ -42,6 +43,7 @@ MANAGED_NAMES = ('Assembly-CSharp-firstpass.dll', 'Assembly-CSharp.dll', 'Assemb
                  'Boo.Lang.dll', 'Ionic.Zlib.dll', 'Mono.Posix.dll', 'Mono.Security.dll', 'SteamworksManaged.dll',
                  'System.Configuration.dll', 'System.Core.dll', 'System.Security.dll', 'System.Xml.dll', 'System.dll', 'UnityEngine.dll')
 EXPECTED_BASE = '2bd1ca1353c228fbbcc04df2355d9cbc545f29ddd06ec1c10a6dd62d7bfda4d2'
+RUNTIME_INPUTS = ('data/UnityEngine.dll', 'data/Assembly-CSharp.modifier-routing.dll')
 
 
 def selected_documents(): return DOCS
@@ -159,7 +161,7 @@ def identity(root):
 
 def bundle_data(root):
     licenses = license_records(root)
-    names = ['VERSION','LICENSE','THIRD_PARTY_NOTICES.md',*DOCS,*STATIC,*CATALOGS,
+    names = ['VERSION','LICENSE','THIRD_PARTY_NOTICES.md',*DOCS,*STATIC,*CATALOGS,*RUNTIME_INPUTS,
              *['src/'+name for name in SCRIPT_DATA],*[ICON_DIR+name for name in ICON_NAMES],
              *licenses,'third_party_licenses/PROVENANCE.json']
     for name in names:
@@ -181,7 +183,7 @@ def freeze(root):
     environment = os.environ.copy(); environment['GIT_OPTIONAL_LOCKS']='0'
     commit = subprocess.check_output(['git','-c','safe.directory='+str(root),'-C',str(root),'rev-parse','HEAD'], env=environment,text=True).strip()
     return {'identity':metadata,'source_commit':commit,'files':files,
-            'runtime_inputs':{'data/UnityEngine.dll':sha(root/'data/UnityEngine.dll')},
+            'runtime_inputs':{name:sha(inside(root/name,root)) for name in RUNTIME_INPUTS},
             'source_frozen':True,'publication_authorized':False,
             'meaning':'Exact local candidate source snapshot; not proof of UI approval or public source clearance'}
 
@@ -191,7 +193,7 @@ def check_freeze(root, path):
     if record.get('source_frozen') is not True: raise ValueError('Missing source freeze marker')
     if record['identity'] != identity(root): raise ValueError('Identity changed after freeze')
     compare_inventory(record['files'],source_inventory(root))
-    compare_inventory(record['runtime_inputs'],{'data/UnityEngine.dll':sha(root/'data/UnityEngine.dll')})
+    compare_inventory(record['runtime_inputs'],{name:sha(inside(root/name,root)) for name in RUNTIME_INPUTS})
     return record
 
 
@@ -212,12 +214,14 @@ def inspect_onefile(executable, snapshot):
     names = {name.replace('\\', '/'): name for name in archive.toc}
     required = ('VERSION', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
                 'third_party_licenses/PROVENANCE.json', *[ICON_DIR+n for n in ICON_NAMES])
-    for name in required:
+    expected = {name:snapshot['files'][name] for name in required}
+    expected.update(snapshot.get('runtime_inputs', {}))
+    for name, digest in expected.items():
         if name not in names:
             raise ValueError('Missing embedded data: '+name)
         payload = archive.extract(names[name])
-        if hashlib.sha256(payload).hexdigest() != snapshot['files'][name]:
-            raise ValueError('Bundled legal/version/brand data differs: '+name)
+        if hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError('Bundled data differs: '+name)
     rows = []
     for name, original in names.items():
         # Only material requiring payload review needs decompression here.

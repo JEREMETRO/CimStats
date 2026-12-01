@@ -108,9 +108,18 @@ def test_exact_three_hour_gap_is_not_all_day():
 def test_tick_seconds_win_over_rounded_display_clock():
     result = prepare([entry('06:00', 发班_tick='216300000000'),
                       entry('06:01', 发班_tick='217200000000')])
-    assert [r['time'] for r in result['entries']] == ['06:00', '06:02']
+    assert [r['time'] for r in result['entries']] == ['06:01', '06:02']
     assert result['average_interval'] == 1.5
     assert result['average_interval_text'] == '1m30s'
+
+
+def test_display_rounds_half_minutes_without_changing_operating_day_or_order():
+    result = prepare([entry(t) for t in ('04:59:30', '23:59:30', '06:10:59', '06:10:30', '06:10:29')])
+    assert [row['display_time'] for row in result['entries']] == [
+        '06:10', '06:11', '06:11', '次日00:00', '次日05:00']
+    assert [row['next_day'] for row in result['entries']] == [False, False, False, False, True]
+    assert [row['clock_seconds'] % 60 for row in result['entries']] == [29, 30, 59, 30, 30]
+    assert prepare([entry('23:59:30')])['last'] == '次日00:00'
 
 
 def test_duplicates_count_as_simultaneous_departures_in_average():

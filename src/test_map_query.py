@@ -13,6 +13,31 @@ def test_filters_are_intersection_with_empty_manual_preserved():
     assert [x.id for x in q.select({'profit_statuses':['missing']}).routes] == [3]
     assert [x.id for x in q.select({'passenger_min':50}).routes] == [1]
 
+
+def test_departure_filter_preserves_zero_and_uses_the_full_save_maximum():
+    from map_query import stats_from_session
+
+    snapshot = sample().snapshot
+    session = {'simulation_time': '2026-12-01 12:00:00', 'lines': [
+        {'对象ID': 1, '当日发班数': 1, '时刻表': {'native': {'entries': [
+            {'运行日掩码': 4, '发班_tick': hour * 36_000_000_000} for hour in (6, 14, 18)]}}},
+        {'对象ID': 2, '时刻表': {'native': {'entries': []}}},
+        {'对象ID': 3, '班次数据完整': False},
+    ]}
+    query = MapQuery(snapshot, stats_from_session(session, snapshot.routes))
+
+    assert {route.id for route in query.select({}).routes} == {1, 2, 3}
+    assert {route.id for route in query.select({'departures_min': 0}).routes} == {1, 2}
+    assert [route.id for route in query.select({'departures_max': 0}).routes] == [2]
+    assert [route.id for route in query.select({'departures_min': 3, 'departures_max': 3}).routes] == [1]
+    state = {'departures_min': 1, 'modes': ['tram'], 'company_ids': ['a'], 'manual_line_ids': [2]}
+    result = query.select(state)
+    assert not result.routes
+    options = query.panel_options(session, state, result)
+    assert options['departures_maximum'] == 3
+    assert {line['id']: line['scheduled_departures'] for line in options['lines']} == {1: 3, 2: 0, 3: None}
+    assert MapQuery(snapshot).panel_options()['departures_maximum'] == 0
+
 def test_zorder_is_independent_and_top_priority_last():
     q=sample()
     a=q.select({'priority_by':'mode','mode_order':['bus','tram']})

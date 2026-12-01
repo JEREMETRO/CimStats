@@ -33,6 +33,18 @@ def test_schedule_panel_is_available_to_line_page():
     assert importlib.util.find_spec('line_schedule_view'), 'SchedulePanel is not implemented'
 
 
+def test_legacy_prepared_schedule_refreshes_labels_but_preserves_unknown_periods(panel):
+    from line_schedule import prepare_schedule
+
+    old = prepare_schedule([{'time': '07:30:30'}, {'time': '07:40:45'}], {}, display_tick=lambda tick: tick)
+    panel.set_line({'班次': {'周一': old['entries']}, '时刻表': {'周一': old}})
+    assert panel.summary_values['service'].text() == '07:31-07:41'
+    assert [row['display_time'] for row in panel.summary['entries']] == ['07:31', '07:41']
+    assert panel.summary['period_diagnostics']['morning_peak']['status'] == 'unconfirmed'
+    assert panel.summary['average_interval'] == old['average_interval']
+    assert old['first'] == '07:30' and old['entries'][0]['display_time'] == '07:30'
+
+
 def departures(count):
     return [dict(time=f'{6 + index // 60:02d}:{index % 60:02d}',
                  vehicle_type=('任意', '小型', '中型', '大型', '未知')[index % 5],
@@ -284,7 +296,7 @@ def test_tooltip_keeps_real_seconds_while_matrix_displays_only_hours_minutes(pan
     panel.set_line({'班次': {'周日': [
         {'time': '06:00', '发班_tick': '216300000000', 'vehicle_type': '中型'},
     ]}})
-    assert panel.matrix.entries[0]['time'] == '06:00'
+    assert panel.matrix.entries[0]['time'] == '06:01'
     assert panel.matrix.tooltip_for(0).splitlines() == [
         '发班序号：第1班', '完整时刻：06:00:30', '车型：中型']
 
@@ -748,3 +760,14 @@ def test_panel_all_explicit_inactive_rows_do_not_create_day_tabs(panel):
     assert panel.day_groups == ()
     assert panel.current_group is None
     assert panel.matrix.entries == []
+
+
+def test_rounded_timetable_tooltip_retains_the_original_midnight_seconds(panel):
+    from line_schedule import prepare_schedule
+    row=prepare_schedule([{'发班_tick':863850000000}])['entries'][0]
+    panel.matrix.set_entries([row])
+    assert row['display_time']=='次日00:00'
+    assert '完整时刻：23:59:45' in panel.matrix.tooltip_for(0)
+    row=dict(row,_daily_raw_ticks=635071967850000000,clock_seconds=0)
+    panel.matrix.set_entries([row])
+    assert '完整时刻：23:59:45' in panel.matrix.tooltip_for(0)

@@ -50,7 +50,7 @@ r < CarProbability[group]
 ```text
 PathFindAction(
     requiredMask = 0,
-    groupPenalty = 102400,
+    groupPenalty = 819200,
     qualityPenalty = QualityImportance[group],
     costPenalty = MoneyImportance[group],
     startSegments,
@@ -84,10 +84,22 @@ candidateLength = previousLength
 若当前段和前一段的 `m_groupObject` 引用不同，再加：
 
 ```text
-candidateRef += groupPenalty       // 公交调用时为 102400
+candidateRef += groupPenalty       // 当前修改版公交请求为 819200
 ```
 
-代码还用 `candidateRef >> 1` 和 `FixedMath.Random` 生成随机微扰，用于近似同值路径的排序稳定化。因此路径选择存在确定的代价主项，也存在可重复于同一随机种子的微小随机项。
+每步扩展先计算该段的增量阻抗 `segmentRef`，再从增量中减去 `segmentRef >> 2` 并加上 `FixedMath.Random(seed, segmentRef >> 1)`。随机项最多使该步增量在约 ±25% 的范围内变化。固定存档路网、接入候选、群体参数和种子时，路径和原生阻抗可以重复得到。更换种子可能改变线路和换乘次数。
+
+完成规划后，居民的 `PathData` 保留路径、路径长度和寻路时间。原生搜索的累计阻抗和已完成任务的随机种子没有随该路径保存。公交搜索长度受线路区段速度和停车时间影响，地图距离按保存的道路和线路几何测量。
+
+当前修改版公交请求的组切换惩罚为 819200；原版对照值为 102400。规划进程按存档 general/time-speed 读取规则，并沿用 RulesetData.Apply 的公式 `10000000 × time-speed ÷ 200` 设置帧时长；历史累计历时不用于重建当前帧长。
+
+CimStats 的地图规划调用 Modifier 的公交寻路组件。独立进程绑定存档的路网、班表、模拟时钟和居民速度，使用 Modifier 的行前候选、种子处理、请求队列和班次校验。公交所选路径的阻抗读取 Modifier 的评分函数。上段随机项是原版 v1.6.3 的规则。
+
+### 选择接口版本
+
+CimStats 仅接入 Modifier 0.2.9 选择接口 v1。CimStats 调用公开 InspectTimedChoices，在未排队的独占请求上获得 sampledPaths、deliveredPaths 和完整池概率，不执行最终抽签。匿名乘客采用原生三类混合概率，真实正ID按原生 MixPassengerSeed 只设置一次类别。候选范围读取 RoutingCandidatePercent 的实际0～100整数。
+
+返回概率与分钟分量属于 sampledPaths；提前登车等交付调整后的 deliveredPaths 独立重算用时、费用质量分量和实际登车数。数据分别保留抽样指标、交付指标及几何调整标记。显示前五不会重算分母；全池条数未由接口提供时保留未知。同一交付链的已返回样本合并概率，原始样本及概率逐项保留。新接口的系数是游戏默认参数，属于待标定模型。
 
 ### `m_groupObject` 的含义边界
 
@@ -283,7 +295,7 @@ Segment.GetConnectionLengthTo(i)   = m_cLenTo[i]（数组为空则为 0）
 
 ### 同一走廊重复站点
 
-两条或多条线路在同一走廊设置大量重叠站点时，居民会把它们视为多个近似等价的候选。若线路质量、票价和到站等待成本接近，固定点随机微扰可能让不同居民选择不同线路，也可能在重新规划后换到另一条线路。它不一定表示居民在比较“线路名称”，而是在比较若干个网络段组合。
+两条或多条线路在同一走廊设置大量重叠站点时，居民会把它们视为多个近似等价的候选。若线路质量、票价和到站等待成本接近，原版寻路的固定点随机扰动可能让不同居民选择不同线路，也可能在重新规划后换到另一条线路。居民寻路比较整条路线所经过的网络段。
 
 ### 一直换来换去
 

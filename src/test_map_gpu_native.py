@@ -64,6 +64,46 @@ def test_gpu_antialiasing_keeps_opaque_frame_and_matches_widget_composition(qt_a
     canvas.close()
 
 
+def test_palette_revision_reuses_native_mesh_and_updates_building_pixels(qt_application):
+    if QApplication.platformName() in ('offscreen','minimal'):
+        pytest.skip('Native GL context required')
+    from dataclasses import replace
+    from map_gpu_geometry import GpuLayers
+    from map_model import MapBuilding
+    canvas=MapCanvas();canvas.resize(400,300)
+    building=MapBuilding(41,'building','Building',(50.,0.,50.),
+        ((20.,0.,20.),(80.,0.,20.),(80.,0.,80.),(20.,0.,80.)))
+    canvas.set_snapshot(MapSnapshot(buildings=(building,),bounds=(0.,0.,100.,100.)))
+    canvas.set_options(stops=False,stop_names=False,line_numbers=False,
+                       building_colors={41:'#ff0000'})
+    canvas.show();_ready(qt_application,canvas)
+    viewport=canvas._vector_viewport
+    renderer=viewport._gpu_renderer
+    original=canvas._gpu_scene
+    point=canvas.world_to_screen((50.,50.))
+    ratio=canvas.devicePixelRatioF()
+    pixel=(round(point.x()*ratio),round(point.y()*ratio))
+    assert viewport.grabFramebuffer().pixelColor(*pixel).name()=='#ff0000'
+    materials=original.base.materials.copy()
+    fills=materials[:,28]==6
+    materials[fills,8:24]=np.tile((0.,1.,0.,1.),4)
+    materials.setflags(write=False)
+    changed=replace(original.base,materials=materials)
+    table=renderer._command_candidates
+    buffers=renderer.vertex_buffer.bufferId(),renderer.index_buffer.bufferId()
+    uploaded=renderer.uploaded_bytes
+    canvas._gpu_scene=GpuLayers(changed,original.routes)
+    viewport._painted_stamp=None
+    canvas._vector_presented_key=None
+    canvas._changed();_ready(qt_application,canvas)
+    assert viewport.grabFramebuffer().pixelColor(*pixel).name()=='#00ff00'
+    assert (renderer.vertex_buffer.bufferId(),renderer.index_buffer.bufferId())==buffers
+    assert renderer._command_candidates is table
+    rows=max(1,int(np.ceil(materials.size/(renderer._texture_width*4))))
+    assert renderer.uploaded_bytes-uploaded==rows*renderer._texture_width*4*4
+    canvas.close()
+
+
 def test_hidden_cpu_preview_is_not_ready_while_native_geometry_is_pending(qt_application):
     from PySide6.QtGui import QImage
     canvas=MapCanvas();canvas.resize(400,300)

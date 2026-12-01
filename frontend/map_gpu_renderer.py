@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import numpy as np
 from shiboken6 import VoidPtr
+from PySide6.QtCore import QSize
 from PySide6.QtGui import QOpenGLContext
 from PySide6.QtOpenGL import (QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram,
                               QOpenGLTexture, QOpenGLVertexArrayObject)
@@ -188,6 +189,26 @@ class GpuMapRenderer:
         from map_gpu_submit import load_submitter
         self._submitter=load_submitter(QOpenGLContext.currentContext())
 
+    def _upload_materials(self, materials):
+        count = max(1, math.ceil(materials.size / (self._texture_width*4)))
+        pixels = np.zeros((count,self._texture_width,4),dtype=np.float32)
+        pixels.reshape(-1)[:materials.size] = materials.reshape(-1)
+        texture = self.texture
+        if texture is None or getattr(self, '_texture_rows', None) != count:
+            texture = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
+            texture.setSize(self._texture_width,count)
+            texture.setFormat(QOpenGLTexture.TextureFormat.RGBA32F)
+            texture.setMinificationFilter(QOpenGLTexture.Filter.Nearest)
+            texture.setMagnificationFilter(QOpenGLTexture.Filter.Nearest)
+            texture.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            texture.allocateStorage(QOpenGLTexture.PixelFormat.RGBA,QOpenGLTexture.PixelType.Float32)
+        texture.setData(QOpenGLTexture.PixelFormat.RGBA,QOpenGLTexture.PixelType.Float32,
+                        VoidPtr(pixels))
+        if self.texture is not None and self.texture is not texture:
+            self.texture.destroy()
+        self.texture, self._texture_rows = texture, count
+        return pixels.nbytes
+
     def upload(self, scene):
         if self.scene is scene:
             return
@@ -199,18 +220,19 @@ class GpuMapRenderer:
         materials = np.asarray(scene.materials,dtype=np.float32)
         if materials.ndim != 2 or materials.shape[1] != 40:
             raise ValueError('Map materials require forty float attributes')
-        count = max(1, math.ceil(materials.size / (self._texture_width*4)))
-        pixels = np.zeros((count,self._texture_width,4),dtype=np.float32)
-        pixels.reshape(-1)[:materials.size] = materials.reshape(-1)
-        texture = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
-        texture.setSize(self._texture_width,count)
-        texture.setFormat(QOpenGLTexture.TextureFormat.RGBA32F)
-        texture.setMinificationFilter(QOpenGLTexture.Filter.Nearest)
-        texture.setMagnificationFilter(QOpenGLTexture.Filter.Nearest)
-        texture.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
-        texture.allocateStorage(QOpenGLTexture.PixelFormat.RGBA,QOpenGLTexture.PixelType.Float32)
-        texture.setData(QOpenGLTexture.PixelFormat.RGBA,QOpenGLTexture.PixelType.Float32,
-                        VoidPtr(pixels))
+        previous = self.scene
+        # All widths, modes, gradients and ordering parameters stay unchanged.
+        # A palette revision keeps both GL buffers and their visibility tables.
+        if (previous is not None
+                and all(getattr(previous, name) is getattr(scene, name)
+                        for name in ('vertices', 'indices', 'commands', 'visibility'))
+                and previous.materials.shape == materials.shape
+                and np.array_equal(previous.materials[:, :8], materials[:, :8])
+                and np.array_equal(previous.materials[:, 24:], materials[:, 24:])):
+            self.uploaded_bytes += self._upload_materials(materials)
+            self.scene = scene
+            return
+        material_bytes = self._upload_materials(materials)
         self.vertex_buffer.bind()
         self.direct_upload &= _allocate_buffer(self.vertex_buffer,vertices)
         self.vertex_buffer.release()
@@ -220,9 +242,6 @@ class GpuMapRenderer:
         self.direct_upload &= _allocate_buffer(self.index_buffer,indices)
         self.vertex_array.release()
         self.index_buffer.release()
-        if self.texture is not None:
-            self.texture.destroy()
-        self.texture=texture
         self.scene=scene
         self._rank_zoom=None
         commands=scene.commands
@@ -243,7 +262,7 @@ class GpuMapRenderer:
                             for offset in (c.start,c.cover_start)}
         self._draw_table=_draw_command_table(commands,len(indices))
         self._prepare_ordering()
-        self.uploaded_bytes += vertices.nbytes + indices.nbytes + pixels.nbytes
+        self.uploaded_bytes += vertices.nbytes + indices.nbytes + material_bytes
 
     def _prepare_ordering(self):
         """Compile array lookups once; navigation never walks saved path lists."""
@@ -357,16 +376,15 @@ class GpuMapRenderer:
     def paint(self, scene, center, zoom, width, height, ratio, *, clear=True):
         if hasattr(scene,'base'):
             self.paint(scene.base,center,zoom,width,height,ratio,clear=clear)
-            if scene.routes.commands:
-                if self._routes_renderer is None:
-                    self._routes_renderer=GpuMapRenderer()
-                routes=self._routes_renderer;before=routes.uploaded_bytes
-                routes.paint(scene.routes,center,zoom,width,height,ratio,clear=False)
-                self.uploaded_bytes+=routes.uploaded_bytes-before
+            self.paint_routes(scene.routes,center,zoom,width,height,ratio)
             return
         self.upload(scene)
         gl=QOpenGLContext.currentContext().functions()
-        gl.glViewport(0,0,round(width*ratio),round(height*ratio))
+        pixels = QSize(width, height) * ratio
+        gl.glViewport(0, 0, pixels.width(), pixels.height())
+        # Starting QPainter disables desktop GL multisampling even on a
+        # multisampled FBO. Restore coverage for the native triangle/stencil passes.
+        gl.glEnable(0x809D)   # MULTISAMPLE
         gl.glDisable(0x0B71)  # DEPTH_TEST
         gl.glDisable(0x0B44)  # CULL_FACE: signed fans need both faces
         gl.glDisable(0x0C11)  # SCISSOR_TEST
@@ -449,6 +467,13 @@ class GpuMapRenderer:
         self.vertex_buffer.release()
         self.vertex_array.release()
         self.index_buffer.release()
+
+    def paint_routes(self,scene,center,zoom,width,height,ratio):
+        if not scene.commands:return
+        if self._routes_renderer is None:self._routes_renderer=GpuMapRenderer()
+        routes=self._routes_renderer;before=routes.uploaded_bytes
+        routes.paint(scene,center,zoom,width,height,ratio,clear=False)
+        self.uploaded_bytes+=routes.uploaded_bytes-before
 
     def destroy(self):
         """Call only while the owning context is current."""

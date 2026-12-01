@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
 from qfluentwidgets import (ComboBox, FluentIcon, IconWidget, TogglePushButton,
                             TransparentToolButton, ToolTip)
 
-from line_schedule import PERIOD_LABELS, prepare_schedule, timetable_entry_inactive
+from line_schedule import precise_departure_clock, PERIOD_LABELS, prepare_schedule, rounded_schedule_presentation, timetable_entry_inactive
 import stats_tokens as tokens
 from stats_typography import ui_font
 from stats_icons import colored_icon
@@ -181,7 +181,9 @@ class ScheduleMatrix(QWidget):
             return None
         column = min(self.columns - 1, position.x() * self.columns // self.width())
         index = y // self.row_height * self.columns + column
-        return index if 0 <= index < len(self.entries) else None
+        if 0 <= index < len(self.entries) and self._visible_rect().contains(self.cell_rect(index)):
+            return index
+        return None
 
     def period_runs(self):
         """Merge adjacent period colors within each row into one paint band."""
@@ -198,12 +200,14 @@ class ScheduleMatrix(QWidget):
                         yield rect.adjusted(0, 2, 0, -2), color
                     start, color = index, following
 
-    def visible_indices(self):
+    def _visible_rect(self):
         if self._scroll is None:
-            visible = self.rect()
-        else:
-            viewport = self._scroll.viewport()
-            visible = QRect(self.mapFrom(viewport, QPoint(0, 0)), viewport.size())
+            return self.rect()
+        viewport = self._scroll.viewport()
+        return QRect(self.mapFrom(viewport, QPoint(0, 0)), viewport.size())
+
+    def visible_indices(self):
+        visible = self._visible_rect()
         return [index for index in range(len(self.entries))
                 if visible.contains(self.cell_rect(index))]
 
@@ -211,11 +215,7 @@ class ScheduleMatrix(QWidget):
         if not 0 <= index < len(self.entries):
             return ''
         entry = self.entries[index]
-        clock = entry.get('display_time') or ('次日' if entry.get('next_day') else '') + entry['time']
-        # The model keeps precise seconds separately from the compact HH:mm glyphs.
-        seconds = entry.get('clock_seconds')
-        if seconds is not None and seconds % 60:
-            clock += ':' + f'{seconds % 60:09.6f}'.rstrip('0').rstrip('.')
+        clock = precise_departure_clock(entry)
         return f'发班序号：第{index + 1}班\n完整时刻：{clock}\n车型：{_vehicle_type(entry)}'
 
     def _hide_tooltip(self):
@@ -284,12 +284,21 @@ class ScheduleMatrix(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '当前日组暂无班次')
             return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        indices = self.visible_indices()
+        if not indices:
+            painter.end()
+            return
+        # Match the footer count and hit area by leaving partial rows blank.
+        top = self.cell_rect(indices[0]).top()
+        bottom = self.cell_rect(indices[-1]).bottom()
+        painter.setClipRect(QRect(0, top, self.width(), bottom - top + 1))
         painter.setPen(Qt.PenStyle.NoPen)
         for rect, color in self.period_runs():
             if event.rect().intersects(rect):
                 painter.setBrush(color)
                 painter.drawRoundedRect(rect, tokens.RADIUS_CONTROL, tokens.RADIUS_CONTROL)
-        for index, entry in enumerate(self.entries):
+        for index in indices:
+            entry = self.entries[index]
             rect = self.cell_rect(index)
             if not event.rect().intersects(rect):
                 continue
@@ -705,7 +714,7 @@ class SchedulePanel(QFrame):
         self.day_groups = tuple(visible_groups)
         prepared = self._line.get('时刻表') or {}
         self._schedules = {
-            group: prepared[group] if group in prepared and self.period_rules is None
+            group: rounded_schedule_presentation(prepared[group]) if group in prepared and self.period_rules is None
             and len(visible_groups[group]) == len(groups[group] or [])
             else prepare_schedule(visible_groups[group], self.period_rules)
             for group in self.day_groups}

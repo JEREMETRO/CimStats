@@ -1,7 +1,8 @@
 """Two compact map information sections using the existing line-page values."""
 from collections.abc import Mapping
 from display_rules import display_mode
-from line_query_page import line_display_value, line_query_name, shown
+from line_query_page import line_display_value, shown
+from line_names import line_query_name
 from map_service_time import operating_time_text, session_line
 from report_model import display_company
 

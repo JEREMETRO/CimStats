@@ -11,7 +11,7 @@ from map_model import (GroupFunctionCount, MapBuilding, MapRoute, MapSnapshot,
 from map_query import MapQuery
 
 
-def test_normal_map_worker_prepares_fresh_snapshot_without_disk_cache(monkeypatch, tmp_path):
+def test_normal_map_worker_uses_disk_cache(monkeypatch, tmp_path):
     import map_geometry
     import map_page
 
@@ -31,7 +31,7 @@ def test_normal_map_worker_prepares_fresh_snapshot_without_disk_cache(monkeypatc
     completed = []
     worker.completed.connect(lambda generation, result: completed.append((generation, result)))
     worker.run()
-    assert calls == [(tmp_path / 'city.save', False, False)]
+    assert calls == [(tmp_path / 'city.save', True, False)]
     assert completed == [(7, snapshot)]
 
 
@@ -259,11 +259,11 @@ def test_normal_open_starts_map_prefetch_and_cancel_discards_it(tmp_path, monkey
     app = QApplication.instance() or QApplication([])
     window = desktop_app.MainWindow()
     started, cancelled = [], []
-    monkeypatch.setattr(window.map_page, 'start_prefetch', started.append)
+    monkeypatch.setattr(window.map_page, 'start_prefetch', lambda path, **settings: started.append((path, settings)))
     monkeypatch.setattr(window.map_page, 'cancel_prefetch', lambda: cancelled.append(True))
     source = tmp_path / 'normal.save'
     window.start_parse(source)
-    assert started == [source]
+    assert started == [(source, {'managed_root': str(tmp_path)})]
     window.cancel_parse()
     assert window.worker.cancel_requested
     assert cancelled == [True]
@@ -271,7 +271,8 @@ def test_normal_open_starts_map_prefetch_and_cancel_discards_it(tmp_path, monkey
     assert cancelled == [True, True]
     replacement = tmp_path / 'replacement.save'
     window.start_parse(replacement)
-    assert started == [source, replacement]
+    assert started == [(source, {'managed_root': str(tmp_path)}),
+                       (replacement, {'managed_root': str(tmp_path)})]
     stopped = []
     monkeypatch.setattr(window.map_page, 'stop_workers', lambda: stopped.append(True) or True)
     window.close()

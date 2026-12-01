@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 import re
 
 TICKS_PER_SECOND = 10_000_000
+MINUTE_TICKS = 60 * TICKS_PER_SECOND
 DAY_TICKS = 86400 * TICKS_PER_SECOND
 OPERATING_DAY_START = 5 * 3600 * TICKS_PER_SECOND
 STOP_GAP_TICKS = 180 * 60 * TICKS_PER_SECOND
@@ -81,7 +82,7 @@ def departure_tick(entry):
         tick = optional_integer(entry.get(key))
         if tick is not None and tick >= 0:
             return tick
-    for key in ('发班时间', 'time'):
+    for key in ('发班时间', 'original_time', 'time'):
         tick = _clock_tick(entry.get(key))
         if tick is not None:
             return tick
@@ -91,6 +92,32 @@ def departure_tick(entry):
 def _clock_label(tick):
     seconds = tick // TICKS_PER_SECOND
     return f'{seconds // 3600:02d}:{seconds % 3600 // 60:02d}'
+
+
+def display_minute_ticks(value):
+    """Round clock labels to the nearest minute, with the half minute rounded up."""
+    return None if value is None else (value + MINUTE_TICKS // 2) // MINUTE_TICKS * MINUTE_TICKS
+
+
+def _departure_labels(tick, next_day, display_tick=display_minute_ticks):
+    if tick is None:
+        return '—', '—'
+    day, clock = divmod(display_tick(tick), DAY_TICKS)
+    time = _clock_label(clock)
+    return time, ('次日' if next_day or day else '') + time
+
+
+def precise_departure_clock(entry):
+    """Format raw departure seconds independently of rounded display labels."""
+    raw = entry.get('_daily_raw_ticks')
+    seconds = raw % DAY_TICKS / TICKS_PER_SECOND if raw is not None else entry.get('clock_seconds')
+    if seconds is None:
+        return entry.get('display_time') or ('次日' if entry.get('next_day') else '') + entry.get('time', '—')
+    whole = int(seconds)
+    clock = ('次日' if entry.get('next_day') else '') + f'{whole // 3600 % 24:02d}:{whole % 3600 // 60:02d}'
+    if seconds % 60:
+        clock += ':' + f'{seconds % 60:09.6f}'.rstrip('0').rstrip('.')
+    return clock
 
 
 def interval_text(minutes):
@@ -126,7 +153,7 @@ def _pair_in_range(start, gap, lower, upper):
                for shift in (-DAY_TICKS, 0, DAY_TICKS))
 
 
-def prepare_schedule(entries, period_rules=None) -> dict:
+def prepare_schedule(entries, period_rules=None, *, display_tick=None) -> dict:
     """Prepare a schedule, its service segments and precise period averages.
 
     Output: entries, first/last (display strings), segments with first/last/count/
@@ -134,6 +161,7 @@ def prepare_schedule(entries, period_rules=None) -> dict:
     None), average_interval_text/tooltip, period texts, *_tooltip values and
     period_diagnostics with departure/interval counts and absence status.
     ``period_rules={}`` explicitly means unconfirmed periods.
+    ``display_tick`` transforms only labels and defaults to half-up minute rounding.
     Invalid clock rows remain visible as — with time_valid=False; their presence
     makes averages unavailable instead of silently undercounting departures.
     All-day grid order starts at 00:00 with no next-day cells. Other grid order
@@ -142,6 +170,7 @@ def prepare_schedule(entries, period_rules=None) -> dict:
     day start; crossing 05:00 does not reset that segment's day offset.
     """
     rules = PERIOD_RULES if period_rules is None else period_rules
+    display_tick = display_minute_ticks if display_tick is None else display_tick
     period_ranges = {period: _ranges(rules, period) for period in PERIOD_LABELS}
     normalized = []
     for source in entries or ():
@@ -150,7 +179,7 @@ def prepare_schedule(entries, period_rules=None) -> dict:
         tick = raw_tick % DAY_TICKS if raw_tick is not None else None
         next_day = tick is not None and tick < OPERATING_DAY_START
         original_time = row.get('original_time', row.get('发班时间', row.get('time', '')))
-        time = _clock_label(tick) if tick is not None else '—'
+        time, displayed = _departure_labels(tick, next_day, display_tick)
         diagnostics = [str(row['diagnostic'])] if row.get('diagnostic') else []
         if tick is None:
             diagnostics.append(f'无法解析发班时间：{original_time or "缺失"}')
@@ -164,7 +193,7 @@ def prepare_schedule(entries, period_rules=None) -> dict:
                    evening_peak='evening_peak' in classifications,
                    original_time=original_time,
                    diagnostic='；'.join(dict.fromkeys(diagnostics)),
-                   display_time=('次日' if next_day else '') + time,
+                   display_time=displayed,
                    clock_seconds=tick / TICKS_PER_SECOND if tick is not None else None,
                    operating_seconds=(tick + (DAY_TICKS if next_day else 0)) / TICKS_PER_SECOND if tick is not None else None)
         normalized.append((tick, row))
@@ -185,8 +214,9 @@ def prepare_schedule(entries, period_rules=None) -> dict:
     if all_day:
         normalized = calendar
         valid = calendar
-        for _, row in normalized:
-            row.update(next_day=False, display_time=row['time'], operating_seconds=row['clock_seconds'])
+        for tick, row in normalized:
+            _, displayed = _departure_labels(tick, False, display_tick)
+            row.update(next_day=False, display_time=displayed, operating_seconds=row['clock_seconds'])
     gaps = [gap for _, gap in pairs if gap < STOP_GAP_TICKS] if complete else []
     average = _mean_minutes(gaps)
     segments = []
@@ -215,7 +245,7 @@ def prepare_schedule(entries, period_rules=None) -> dict:
                 count += 1
             labels = []
             for tick in (first_unfolded, unfolded_tick):
-                day, clock = divmod(tick, DAY_TICKS)
+                day, clock = divmod(display_tick(tick), DAY_TICKS)
                 prefix = '' if day == 0 else '次日' if day == 1 else '后日' if day == 2 else f'{day}日后'
                 labels.append(prefix + _clock_label(clock))
             first, last = labels
@@ -286,6 +316,32 @@ def prepare_schedule(entries, period_rules=None) -> dict:
             interval_count=len(period_gaps))
         result[f'{period}_tooltip'] = note
     return result
+
+
+def rounded_schedule_presentation(summary):
+    """Refresh legacy prepared labels while retaining all source statistics."""
+    entries = []
+    changed = False
+    for row in summary['entries']:
+        tick = departure_tick(row)
+        time, display = _departure_labels(tick % DAY_TICKS if tick is not None else None, row.get('next_day'))
+        if time != row.get('time') or display != row.get('display_time'):
+            row = dict(row, time=time, display_time=display)
+            changed = True
+        entries.append(row)
+    if not changed:
+        return summary
+    labels = prepare_schedule(summary['entries'], {})
+    updated = dict(summary, entries=entries)
+    for key in ('first', 'last', 'segments', 'service_text'):
+        updated[key] = labels[key]
+    original_service = summary.get('service_text')
+    if original_service:
+        for key in ('first_tooltip', 'last_tooltip'):
+            if key in summary:
+                updated[key] = summary[key].replace(f'运营区间：{original_service}；',
+                                                     f"运营区间：{labels['service_text']}；", 1)
+    return updated
 
 
 def weekly_vehicle_average(entries, duration_tick):

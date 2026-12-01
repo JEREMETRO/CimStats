@@ -122,32 +122,49 @@ def _array_bytes(arrays):
     return total
 
 
-def _scene_bytes(scene,cancelled):
-    if not hasattr(scene,'vertices'):
-        return _estimated_bytes(scene,cancelled)
+def _command_bytes(commands,cancelled):
     # A command has a fixed dataclass header, scalar fields, bounds and an
     # optional tile. Members hold (order, bounds, span, material). These upper
     # allowances deliberately overcount shared scalar/bounds Python objects.
-    total=(sys.getsizeof(scene)+sys.getsizeof(scene.commands)
-           +_array_bytes((scene.vertices,scene.materials,scene.indices)))
-    visibility=getattr(scene,'visibility',None)
-    if visibility is not None:total+=visibility.estimated_bytes
-    for start in range(0,len(scene.commands),1024):
+    total=sys.getsizeof(commands)
+    for start in range(0,len(commands),1024):
         if cancelled is not None and cancelled():raise InterruptedError()
-        total+=sum(1024+384*len(command.connection_members) for command in scene.commands[start:start+1024])
+        total+=sum(1024+384*len(command.connection_members) for command in commands[start:start+1024])
     return total
 
 
-def _prepared_bytes(prepared,cancelled):
-    total=1024;arrays=[]
-    for batches in (prepared.roads,prepared.buildings):
-        total+=sys.getsizeof(batches)
-        for index,batch in enumerate(batches):
-            if index%256==0 and cancelled is not None and cancelled():raise InterruptedError()
-            total+=1024+batch.path.capacity()*32
-            total+=sum(384+path.capacity()*32 for _,path in batch.members)
-    total+=sys.getsizeof(prepared.connections)
-    for index,connection in enumerate(prepared.connections):
+def _size(owner,cancelled):
+    return sys.getsizeof(owner)
+
+
+def _scene_owners(scene):
+    if not hasattr(scene,'vertices'):
+        yield scene,_estimated_bytes
+        return
+    yield scene,_size
+    yield scene.commands,_command_bytes
+    visibility=getattr(scene,'visibility',None)
+    if visibility is not None:yield visibility,lambda owner,cancelled:owner.estimated_bytes
+    for array in (scene.vertices,scene.materials,scene.indices):
+        while array is not None:
+            yield array,_size
+            if isinstance(array,np.ndarray):array=array.base
+            elif isinstance(array,memoryview):array=array.obj
+            else:break
+
+
+def _batch_bytes(batches,cancelled):
+    total=sys.getsizeof(batches)
+    for index,batch in enumerate(batches):
+        if index%256==0 and cancelled is not None and cancelled():raise InterruptedError()
+        total+=1024+batch.path.capacity()*32
+        total+=sum(384+path.capacity()*32 for _,path in batch.members)
+    return total
+
+
+def _connection_bytes(connections,cancelled):
+    total=sys.getsizeof(connections);arrays=[]
+    for index,connection in enumerate(connections):
         if index%256==0 and cancelled is not None and cancelled():raise InterruptedError()
         total+=512
         for template in connection.templates:
@@ -156,12 +173,15 @@ def _prepared_bytes(prepared,cancelled):
             # is charged here; each view header is in the template allowance.
             arrays.extend(array.base if array.base is not None else array
                           for array in (template.screen_base,template.normals,template.fractions))
-    total+=_array_bytes(arrays)
-    for tiles in (prepared.road_tiles,prepared.building_tiles):
-        total+=256*len(tiles)+64*sum(len(indices) for indices in tiles.values())
-    total+=256*len(prepared.connection_tiles)
-    total+=128*sum(len(indices) for _,indices in prepared.connection_tiles.values())
-    return total
+    return total+_array_bytes(arrays)
+
+
+def _tiles_bytes(tiles,cancelled):
+    return 256*len(tiles)+64*sum(len(indices) for indices in tiles.values())
+
+
+def _connection_tiles_bytes(tiles,cancelled):
+    return 256*len(tiles)+128*sum(len(indices) for _,indices in tiles.values())
 
 
 def retained_resources(value,cancelled=None,known=None):
@@ -171,8 +191,11 @@ def retained_resources(value,cancelled=None,known=None):
         scene=value;prepared=None;sources=()
     else:
         scene,prepared,sources=value
-    owners=[(scene.base,_scene_bytes),(scene.routes,_scene_bytes)]
-    if prepared is not None:owners.append((prepared,_prepared_bytes))
+    owners=[*_scene_owners(scene.base),*_scene_owners(scene.routes)]
+    if prepared is not None:
+        owners.extend(((prepared,_size),(prepared.roads,_batch_bytes),(prepared.buildings,_batch_bytes),
+                       (prepared.connections,_connection_bytes),(prepared.road_tiles,_tiles_bytes),
+                       (prepared.building_tiles,_tiles_bytes),(prepared.connection_tiles,_connection_tiles_bytes)))
     owners.extend((source,_source_bytes) for source in sources)
     result={}
     for owner,estimate in owners:
@@ -202,22 +225,35 @@ class SceneVariantCache:
         self._entries.move_to_end(key)
         return record[0]
 
+    def get_base(self,binding):
+        for key in reversed(self._entries):
+            if self._entries[key][3]==binding:
+                return self.get(key)
+        return None
+
+    def get_mesh(self,signature):
+        for key in reversed(self._entries):
+            candidate=self._entries[key][4]
+            if candidate is not None and candidate[:-1]==signature[:-1]:
+                return self.get(key),candidate[-1]
+        return None
+
     def _remove(self,key):
-        _,resources,overhead=self._entries.pop(key);self.retained_bytes-=overhead
+        _,resources,overhead,_,_=self._entries.pop(key);self.retained_bytes-=overhead
         for identity in resources:
             owner,size,count=self._resources[identity]
             if count>1:self._resources[identity]=(owner,size,count-1)
             else:
                 del self._resources[identity];self.retained_bytes-=size
 
-    def put(self,key,value,resources=None):
+    def put(self,key,value,resources=None,*,base_binding=None,mesh_signature=None):
         resources=retained_resources(value,known=self.resource_sizes()) if resources is None else resources
         # Includes keys, per-entry owner table, global owner records, LRU nodes,
         # wrapper tuples and dictionaries. Owner table cardinality is small.
         overhead=_estimated_bytes(key)+4096+len(resources)*512
         if key in self._entries:self._remove(key)
         if not self.max_entries or sum(size for _,size in resources.values())+overhead>self.byte_budget:return
-        self._entries[key]=(value,resources,overhead);self.retained_bytes+=overhead
+        self._entries[key]=(value,resources,overhead,base_binding,mesh_signature);self.retained_bytes+=overhead
         for identity,(owner,size) in resources.items():
             count=self._resources.get(identity,(None,0,0))[2]
             self._resources[identity]=(owner,size,count+1)

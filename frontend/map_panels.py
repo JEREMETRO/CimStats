@@ -1,13 +1,13 @@
 """Fluent map controls. Panels own presentation state, never save-game data."""
 from __future__ import annotations
 from copy import deepcopy
-from math import isfinite, sqrt
+from math import isfinite, sqrt, floor, log10
 from datetime import datetime,timedelta
 import re
 from PySide6.QtCore import Qt, Signal, QRect, QSize, QDateTime
 from PySide6.QtGui import QColor, QIcon, QPixmap, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QListWidgetItem, QAbstractItemView, QFrame, QGridLayout, QButtonGroup, QSizePolicy
-from qfluentwidgets import CheckBox, ComboBox, LineEdit, PushButton, ListWidget, BodyLabel, RadioButton, FluentIcon, TransparentPushButton, CompactDoubleSpinBox, setCustomStyleSheet
+from qfluentwidgets import IconWidget, CheckBox, ComboBox, LineEdit, PushButton, ListWidget, BodyLabel, RadioButton, FluentIcon, TransparentPushButton, CompactDoubleSpinBox, setCustomStyleSheet
 from qfluentwidgets.components.widgets.slider import SliderHandle
 from stats_controls import StatisticsScrollArea, button_text_size
 from stats_typography import ui_font
@@ -16,12 +16,13 @@ from semantic_colors import PROFIT, category, building_function_fill, map_fill
 from map_model import BuildingFunctionValues
 from display_rules import display_mode, format_number, truncated_number
 from map_line_labels import resolve_line_labels
+from map_query import within_bounds
 from ui_kit import FlowLayout
 from map_canvas import ROAD_STYLES
 
 _SET_KEYS = ('road_levels', 'building_classes', 'building_uses', 'layer_modes', 'modes', 'company_ids', 'manual_line_ids', 'profit_statuses')
 _DEFAULTS = dict(roads=True, buildings=True, routes=True, **{k:None for k in _SET_KEYS},
-    passenger_min=None, passenger_max=None, building_color_by='class', building_class_target=None,
+    passenger_min=None, passenger_max=None, departures_min=None, departures_max=None, building_color_by='class', building_class_target=None,
     building_metric='density', direction='whole', color_by='mode', interval_mode='daytime', priority_by='mode',
     passenger_desc=True, mode_order=[], company_order=[], deadhead=False, stops=True,
     stop_names=False, line_numbers=False, mode_widths={}, distinguish_directions=False, building_emphasis=None,
@@ -30,6 +31,7 @@ _PROFITS = [dict(id=entry.key, name=entry.name, color=entry.color) for entry in 
 _FILTER_BLOCK_KEYS = {
     'company_ids':('company_ids',), 'modes':('modes',), 'profit_statuses':('profit_statuses',),
     'passengers':('passenger_min','passenger_max'),
+    'departures':('departures_min','departures_max'),
     'service':('service_time_mode','service_start','service_end'),
     'manual_line_ids':('manual_line_ids',),
 }
@@ -106,11 +108,19 @@ class _RangeHandle(SliderHandle):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
     def mousePressEvent(self,event):
         if event.button()==Qt.MouseButton.LeftButton:
-            self.setFocus(Qt.FocusReason.MouseFocusReason);self.axis._drag=self.index
+            x=self.axis.mapFromGlobal(event.globalPosition().toPoint()).x()
+            first,last=self.axis.values()
+            if first==last and not self.axis._single:
+                target=1 if x>=self.axis._x(first) else 0
+            else:
+                candidates=(0,) if self.axis._single else (0,1)
+                target=min(candidates,key=lambda i:abs(x-self.axis._x(self.axis.values()[i])))
+            self.axis._drag=target
+            self.axis.handles[target].setFocus(Qt.FocusReason.MouseFocusReason)
         super().mousePressEvent(event)
     def mouseMoveEvent(self,event):
-        if self.axis._drag==self.index:
-            self.axis._move_to(self.index,self.axis.mapFromGlobal(event.globalPosition().toPoint()).x());event.accept()
+        if self.axis._drag is not None:
+            self.axis._move_to(self.axis._drag,self.axis.mapFromGlobal(event.globalPosition().toPoint()).x());event.accept()
         else:super().mouseMoveEvent(event)
     def mouseReleaseEvent(self,event):
         self.axis._drag=None;super().mouseReleaseEvent(event)
@@ -118,7 +128,9 @@ class _RangeHandle(SliderHandle):
         keys={Qt.Key.Key_Left:-1,Qt.Key.Key_Down:-1,Qt.Key.Key_Right:1,Qt.Key.Key_Up:1,
               Qt.Key.Key_PageDown:-self.axis.page_step,Qt.Key.Key_PageUp:self.axis.page_step}
         value=self.axis.values()[self.index]
-        if event.key() in keys:value+=keys[event.key()]
+        if event.key() in keys:
+            step=getattr(self.axis,'keyboard_position',None)
+            value=step(self.index,keys[event.key()]) if step is not None else value+keys[event.key()]
         elif event.key()==Qt.Key.Key_Home:value=0
         elif event.key()==Qt.Key.Key_End:value=self.axis.maximum
         else:super().keyPressEvent(event);return
@@ -415,10 +427,9 @@ class _FilterSection(QFrame):
         layout=QVBoxLayout(self);layout.setContentsMargins(10,6,10,6);layout.setSpacing(4)
         self.toggle=_style_control(TransparentPushButton(''));self.toggle.setAccessibleName(f'展开或折叠{title}')
         header=QHBoxLayout(self.toggle);header.setContentsMargins(0,0,0,0);header.setSpacing(8)
-        self.title_label=_style_control(BodyLabel(title));self.arrow_label=_style_control(BodyLabel(''))
+        self.title_label=_style_control(BodyLabel(title));self.arrow_label=IconWidget(FluentIcon.CHEVRON_RIGHT);self.arrow_label.setFixedSize(12,12)
         for label in (self.title_label,self.arrow_label):label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
-        self.arrow_label.setAlignment(Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.title_label);header.addStretch(1);header.addWidget(self.arrow_label)
         layout.addWidget(self.toggle)
         self.summary_label=_style_control(BodyLabel(''),tokens.FONT_SIZE_CAPTION,tokens.TEXT_SECONDARY)
@@ -431,7 +442,7 @@ class _FilterSection(QFrame):
         self.set_expanded(False)
     def is_expanded(self):return not self.body.isHidden()
     def set_expanded(self,expanded):
-        self.body.setVisible(bool(expanded));self.arrow_label.setText('▾' if expanded else '▸')
+        self.body.setVisible(bool(expanded));self.arrow_label.setIcon(FluentIcon.CHEVRON_DOWN_MED if expanded else FluentIcon.CHEVRON_RIGHT)
         self.expandedChanged.emit(bool(expanded))
     def set_summary(self,text):
         self.summary_label.setText(text);self.summary_label.setVisible(bool(text))
@@ -447,6 +458,7 @@ class _PassengerAxis(_RangeAxis):
         super().__init__(1100,[(0,'0'),(self.position(10000),'1万'),(self.position(30000),'3万'),(1100,'∞')],'客流')
         self.endpoint_labels=('下限','上限');self.show_endpoint_labels=False
         for handle,name in zip(self.handles,('客流下限','客流上限')):handle.setAccessibleName(name)
+    def value_at(self,value):return self.passenger_value(value)
     def _change(self,index,value):
         first,last=self.values()
         if index==0:value=min(last,self.finite_maximum,value)
@@ -457,18 +469,18 @@ class _PassengerAxis(_RangeAxis):
         super()._change(index,value)
 
 
-class _PassengerRangeEditor(QWidget):
+class _NumericRangeEditor(QWidget):
     changed=Signal(object,object)
-    def __init__(self,parent=None):
-        super().__init__(parent);self._setting=False
+    def __init__(self,parent=None,*,axis=None,titles=('最少人次','最多人次'),integer=False):
+        super().__init__(parent);self._setting=False;self._integer=integer
         layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(4)
         row=QHBoxLayout();row.setSpacing(8);layout.addLayout(row)
-        for key,title in [('min','最少人次'),('max','最多人次')]:
+        for key,title in zip(('min','max'),titles):
             host=QWidget();column=QVBoxLayout(host);column.setContentsMargins(0,0,0,0);column.setSpacing(4)
             column.addWidget(_style_control(BodyLabel(title),tokens.FONT_SIZE_CAPTION,tokens.TEXT_SECONDARY))
             edit=_style_control(LineEdit());edit.setAccessibleName(title);column.addWidget(edit);row.addWidget(host,1)
             edit.editingFinished.connect(self._typed);setattr(self,key+'_edit',edit)
-        self.axis=_PassengerAxis();layout.addWidget(self.axis);self.axis.valueChanged.connect(self._slid)
+        self.axis=axis if axis is not None else _PassengerAxis();layout.addWidget(self.axis);self.axis.valueChanged.connect(self._slid)
         self.error_label=_style_control(BodyLabel(''),tokens.FONT_SIZE_CAPTION,tokens.ERROR_COLOR)
         self.error_label.setWordWrap(True);self.error_label.hide();layout.addWidget(self.error_label)
     def values(self):
@@ -478,9 +490,9 @@ class _PassengerRangeEditor(QWidget):
                 text=edit.text().strip().replace(',','')
                 if index==1 and text in ('','∞','不限'):value=None
                 else:
-                    value=truncated_number(float(text or '0'))
-                    if value is None or value<0:raise ValueError
-                    value=float(value)
+                    raw=float(text or '0')
+                    if not isfinite(raw) or raw<0 or self._integer and not raw.is_integer():raise ValueError
+                    value=int(raw) if self._integer else float(truncated_number(raw))
                 values.append(value)
             if values[1] is not None and values[0]>values[1]:raise ValueError
         except (TypeError,ValueError,OverflowError):
@@ -501,7 +513,7 @@ class _PassengerRangeEditor(QWidget):
         values=self.values()
         if values is not None:self.set_values(*values);self.changed.emit(*values)
     def _slid(self,minimum,maximum):
-        values=[self.axis.passenger_value(minimum),None if maximum==self.axis.maximum else self.axis.passenger_value(maximum)]
+        values=[self.axis.value_at(minimum),None if maximum==self.axis.maximum else self.axis.value_at(maximum)]
         previous=self.values()
         if previous is not None:
             for index,position in enumerate((minimum,maximum)):
@@ -511,6 +523,47 @@ class _PassengerRangeEditor(QWidget):
             if minimum!=self._axis_positions[0]:values[0]=values[1]
             else:values[1]=values[0]
         self.set_values(*values);self.error_label.clear();self.error_label.hide();self.changed.emit(*values)
+
+
+class _PassengerRangeEditor(_NumericRangeEditor):
+    pass
+
+
+class _DeparturesAxis(_PassengerAxis):
+    def __init__(self):
+        self.limit=0
+        super().__init__()
+        self.setAccessibleName('班次')
+        for handle,name in zip(self.handles,('班次下限','班次上限')):handle.setAccessibleName(name)
+        self.set_limit(0)
+    def position(self,value):return min(self.finite_maximum,max(0,round(value)))
+    def value_at(self,value):return min(self.limit,max(0,int(value)))
+    def keyboard_position(self,index,step):
+        position=self.values()[index]
+        if position==self.maximum:return self.finite_maximum if step<0 else self.maximum
+        count=self.value_at(position)+step
+        if index==1 and count>self.limit:return self.maximum
+        return self.position(max(0,count))
+    def set_limit(self,value):
+        first,last=self.values()
+        lower=self.value_at(first)
+        upper=None if last==self.maximum else self.value_at(last)
+        self.data_maximum=max(0,int(value))
+        target=max(10,self.data_maximum/3)
+        power=10**floor(log10(target))
+        self.tick_step=next(n*power for n in (1,2,5,10) if n*power>=target)
+        self.limit=self.finite_maximum=((self.data_maximum+self.tick_step-1)//self.tick_step)*self.tick_step
+        self.maximum=self.limit+self.tick_step
+        self.page_step=self.tick_step
+        self.ticks=[(v,str(v)) for v in range(0,self.limit+1,self.tick_step)]
+        self.ticks.append((self.maximum,'∞'))
+        self.set_values(self.position(lower),self.maximum if upper is None else self.position(upper))
+
+
+
+class _DeparturesRangeEditor(_NumericRangeEditor):
+    def __init__(self,parent=None):
+        super().__init__(parent,axis=_DeparturesAxis(),titles=('最少班次','最多班次'),integer=True)
 
 
 class MapPanelSet(QWidget):
@@ -707,6 +760,13 @@ class MapPanelSet(QWidget):
         self.passenger_editor.changed.connect(self._passenger_draft_changed)
         for edit in (self.passenger_editor.min_edit,self.passenger_editor.max_edit):
             edit.textChanged.connect(lambda:self._filter_text_edited('passengers',self.passenger_editor._setting))
+        departures=section('departures','班次')
+        self.departures_date=_style_control(BodyLabel(''),tokens.FONT_SIZE_CAPTION,tokens.TEXT_SECONDARY)
+        self.departures_editor=_DeparturesRangeEditor();departures.addWidget(self.departures_editor)
+        self.controls['departures_min']=self.departures_editor.min_edit;self.controls['departures_max']=self.departures_editor.max_edit
+        self.departures_editor.changed.connect(self._departures_draft_changed)
+        for edit in (self.departures_editor.min_edit,self.departures_editor.max_edit):
+            edit.textChanged.connect(lambda:self._filter_text_edited('departures',self.departures_editor._setting))
         service=section('service','运营时间')
         self._choices(service,'service_time_mode','', [('off','不限'),('instant','时刻'),('range','时段')],3)
         self.service_editor=_ServiceTimeEditor();service.addWidget(self.service_editor)
@@ -739,9 +799,9 @@ class MapPanelSet(QWidget):
         block.expandedChanged.connect(stretch_selection)
         self.group_summaries['manual_line_ids'].hide()
         for key,block in self.filter_sections.items():
-            if key=='passengers':
+            if key in ('passengers','departures'):
                 footer=QWidget();row=QHBoxLayout(footer);row.setContentsMargins(0,0,0,0);row.setSpacing(8)
-                row.addWidget(self.passenger_date,0,Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
+                row.addWidget(self.passenger_date if key=='passengers' else self.departures_date,0,Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
                 row.addStretch(1);row.addWidget(block.apply_button);block.body_layout.addWidget(footer)
             else:block.body_layout.addWidget(block.apply_button,0,Qt.AlignmentFlag.AlignRight)
         layout.addStretch(0)
@@ -793,13 +853,15 @@ class MapPanelSet(QWidget):
         for key in ('manual_line_ids','company_ids','modes','profit_statuses'):
             self._state[key]={item['id'] for item in self._options.get(key,[])}
         self._state['passenger_min']=self._state['passenger_max']=None
+        self._state['departures_min']=self._state['departures_max']=None
         self._state['service_time_mode']='off'
         self._filter_drafts={key:deepcopy(self._state[key]) for key in _FILTER_OWNER};self._dirty_filters.clear()
         self.search.clear(); self._refresh(); self.stateChanged.emit(self.state())
 
     def _confirm_filter(self,block):
-        if block=='passengers':
-            values=self.passenger_editor.values()
+        if block in ('passengers','departures'):
+            editor=self.passenger_editor if block=='passengers' else self.departures_editor
+            values=editor.values()
             if values is None:return
             self._filter_drafts.update(zip(_FILTER_BLOCK_KEYS[block],values))
         elif block=='service':
@@ -816,6 +878,10 @@ class MapPanelSet(QWidget):
     def _passenger_draft_changed(self,minimum,maximum):
         self._filter_drafts.update(passenger_min=minimum,passenger_max=maximum)
         self._dirty_filters.add('passengers')
+
+    def _departures_draft_changed(self,minimum,maximum):
+        self._filter_drafts.update(departures_min=minimum,departures_max=maximum)
+        self._dirty_filters.add('departures')
 
     def _filter_text_edited(self,block,setting):
         if not setting and not self._updating:self._dirty_filters.add(block)
@@ -958,9 +1024,8 @@ class MapPanelSet(QWidget):
         if profit not in ('profit','loss','zero','missing'):
             profit='missing' if profit is None else 'profit' if profit>0 else 'loss' if profit<0 else 'zero'
         if self._state['profit_statuses'] is not None and profit not in self._state['profit_statuses']:return False
-        minimum,maximum=self._state['passenger_min'],self._state['passenger_max']; number=line.get('passengers')
-        if (minimum is not None or maximum is not None) and number is None:return False
-        return (minimum is None or number>=minimum) and (maximum is None or number<=maximum)
+        return (within_bounds(line.get('passengers'),self._state['passenger_min'],self._state['passenger_max'])
+                and within_bounds(line.get('scheduled_departures'),self._state['departures_min'],self._state['departures_max']))
 
     def _refresh_lines(self):
         from line_search import line_matches_search
@@ -1011,11 +1076,13 @@ class MapPanelSet(QWidget):
         selected=self._state['manual_line_ids'];lines=self._options.get('lines',[])
         if selected is not None and not all(line['id'] in selected for line in lines):
             criteria['manual_line_ids']=f"{sum(line['id'] in selected for line in lines)}条"
-        minimum,maximum=self._state['passenger_min'],self._state['passenger_max']
-        if minimum is not None or maximum is not None:
-            low=format_number(0 if minimum is None else minimum,grouped=False)
-            high='∞' if maximum is None else format_number(maximum,grouped=False)
-            criteria['passengers']=f'{low}-{high}人次'
+        for block,low_key,high_key,unit in (('passengers','passenger_min','passenger_max','人次'),
+                                                ('departures','departures_min','departures_max','班')):
+            minimum,maximum=self._state[low_key],self._state[high_key]
+            if minimum is not None or maximum is not None:
+                low=format_number(0 if minimum is None else minimum,grouped=False)
+                high='∞' if maximum is None else format_number(maximum,grouped=False)
+                criteria[block]=f'{low}-{high}{unit}'
         mode=self._state['service_time_mode']
         if mode!='off':
             start=QDateTime.fromString(self._state['service_start'],Qt.DateFormat.ISODate)
@@ -1094,7 +1161,7 @@ class MapPanelSet(QWidget):
             self.mode_width_controls=self.width_editor.spins
             self.width_section.setVisible(bool(self._options.get('modes')))
             for key,widget in self.controls.items():
-                if key in ('service_start','service_end','passenger_min','passenger_max'):continue
+                if key in ('service_start','service_end','passenger_min','passenger_max','departures_min','departures_max'):continue
                 current=self._filter_drafts.get(key,self._state[key])
                 widget.blockSignals(True)
                 if isinstance(widget,_ChoiceGroup):widget.set_value(current)
@@ -1120,6 +1187,12 @@ class MapPanelSet(QWidget):
             self.passenger_date.setText('平均客流' if source=='平均客流' or self._options.get('passenger_source')=='average' else str(date or ''))
             if 'passengers' not in self._dirty_filters:
                 self.passenger_editor.set_values(self._filter_drafts['passenger_min'],self._filter_drafts['passenger_max'])
+            self.departures_date.setText(str(date or ''))
+            maximum=self._options.get('departures_maximum',0)
+            self.departures_editor.axis.set_limit(maximum)
+            if 'departures' not in self._dirty_filters:
+                self.departures_editor.set_values(self._filter_drafts['departures_min'],self._filter_drafts['departures_max'])
+            else:self.departures_editor._axis_positions=self.departures_editor.axis.values()
             self._refresh_lines(); self._sync_layer_checks(); self._summaries()
             if 'service' not in self._dirty_filters:
                 self.service_editor.set_state(self._filter_drafts,self._service_clock.toPython() if self._service_clock is not None else None)

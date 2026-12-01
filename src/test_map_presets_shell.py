@@ -72,28 +72,35 @@ def routes():
                  RouteDirection('one_way'), leg_map_length_units=(102400,)),
     )
 
-def page_with_map(settings, app):
+def page_with_map(settings, app, *, lines=()):
     from map_page import MapPage
     from map_model import MapSnapshot
     page = MapPage(settings)
     page.resize(960, 680); page.show(); app.processEvents()
-    page.set_session({'save_key': 'A'})
+    page.set_session({'save_key': 'A','lines':lines})
     page.set_snapshot(MapSnapshot(routes=routes(), bounds=(0,0,500,500)))
     return page
 
 # The old filtered canvas search would hide a valid single-line navigation target.
 def test_single_search_ignores_network_filters_and_preserves_query(settings, app):
-    page = page_with_map(settings, app)
+    lines=[dict(对象ID=20,线路名称='7路',线路号=7,运输制式='tram',公司标识='b'),
+           dict(对象ID=99,线路名称='7路',线路号=7,运输制式='bus',公司标识='b')]
+    page = page_with_map(settings, app,lines=lines)
     try:
         canvas, query = page.canvas, page.query
         state = page.panel_set.state(); state['manual_line_ids'] = [10]
         page.apply_state(state)
+        assert set(canvas.options['route_labels'])=={10,20}
+        assert canvas.options['route_labels'][20]=='有轨电车7号线'
+        labels=query.line_labels
         page.set_preset('single')
-        found = page.search('Hill')
+        found = page.search('有轨电车7号线')
         assert [item.id for item in found] == [20]
+        assert found[0].label==canvas.options['route_labels'][20]
         assert page.show_route(20, page.save_token)
         assert [route.id for route in page.canvas.snapshot.routes] == [20]
         page.set_preset('network')
+        assert query.line_labels is labels
         assert [route.id for route in page.canvas.snapshot.routes] == [10]
         assert page.canvas is canvas and page.query is query
     finally: page.close()
@@ -404,8 +411,8 @@ def test_single_status_uses_fact_day(settings, app):
         assert '2023-02-09' not in page.status.text()
     finally: page.close()
 
-# Worker must explicitly prevent disk snapshots, even if a service default regresses.
-def test_map_worker_disables_disk_snapshot_io(tmp_path, app, monkeypatch):
+# The normal map worker uses the persistent snapshot cache.
+def test_map_worker_uses_disk_snapshot_io(tmp_path, app, monkeypatch):
     import map_geometry
     from map_model import MapSnapshot
     from map_page import MapWorker
@@ -423,4 +430,4 @@ def test_map_worker_disables_disk_snapshot_io(tmp_path, app, monkeypatch):
     worker.run()
     assert not errors
     assert len(results)==1 and results[0][0]==7
-    assert not marker.exists()
+    assert marker.exists()

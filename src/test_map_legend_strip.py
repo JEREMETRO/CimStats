@@ -90,6 +90,38 @@ def test_standalone_default_export_size_remains_the_plot_size(canvas,tmp_path):
     assert QImage(str(path)).size()==canvas.size()
 
 
+def test_native_export_keeps_frame_pixels_and_adds_only_separate_layers(canvas,tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from map_vector import gpu_vector_template
+
+    viewport=canvas._vector_viewport
+    native=QImage(canvas.size()*2,QImage.Format.Format_RGB32)
+    native.setDevicePixelRatio(2)
+    native.fill(QColor('#123456'))
+    calls=[]
+    def paint_data(painter,*,software=False):
+        calls.append(software)
+        painter.fillRect(0,0,3,3,QColor('#789abc'))
+    canvas._simulation_data_overlay=SimpleNamespace(isHidden=lambda:False,paint_data=paint_data)
+    canvas._planning_overlay=SimpleNamespace(
+        paint_route=lambda painter:painter.fillRect(6,6,3,3,QColor('#fa7812')))
+    canvas.set_options(legend_items=metric_legend('interval','2013-05-23'),legend_external=True)
+    canvas._vector_prepared=gpu_vector_template(canvas.snapshot)
+    canvas._vector_viewport=SimpleNamespace(grabFramebuffer=lambda:native)
+    monkeypatch.setattr(canvas,'can_export',lambda:True)
+    try:
+        path=tmp_path/'native.png'
+        assert canvas.export_image(path)
+        image=QImage(str(path))
+        assert image.size()==canvas.export_size()
+        assert image.pixelColor(50,50).name()=='#123456'
+        assert image.pixelColor(1,1).name()=='#789abc'
+        assert image.pixelColor(7,7).name()=='#fa7812'
+        assert image.pixelColor(1,canvas.height()).name()!='#123456'
+        assert calls==[False]
+    finally:canvas._vector_viewport=viewport
+
+
 @pytest.mark.parametrize('size',[(0,400),(500,0)])
 def test_zero_viewport_cannot_publish_or_export_a_complete_frame(canvas,tmp_path,size):
     canvas.set_options(legend_external=True,legend_items=metric_legend('interval','2013-05-23'))

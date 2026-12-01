@@ -10,7 +10,7 @@ Project-owned source code is licensed under **GNU General Public License v3.0, G
 
 ## Included open-source components
 
-以下组件包含在 CimStats 0.1.3 发布包中：
+以下为 CimStats 使用的开源组件：
 
 | 组件 | 版本 | 原许可 |
 |---|---|---|
@@ -29,6 +29,7 @@ Project-owned source code is licensed under **GNU General Public License v3.0, G
 | pillow | 12.2.0 | MIT-CMU |
 | lxml | 6.1.0 | BSD-3-Clause |
 | psutil | 7.2.2 | BSD-3-Clause |
+| dncil | 1.0.2 | Apache-2.0 |
 | pythonnet | 3.1.0 | MIT |
 | clr_loader | 0.3.1 | MIT |
 | certifi | 2026.4.22 | MPL-2.0 |

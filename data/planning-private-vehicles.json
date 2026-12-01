@@ -1,0 +1,17 @@
+{
+  "source": "Default/Vehicles.bundle",
+  "source_sha256": "fc7b09f1d2a29a7b328e6efdae64e663e78d2b317db435c806e26a729cbe3a05",
+  "units_per_metre": 1024,
+  "fields": ["maxSpeed", "acceleration", "braking", "turning", "socialClasses", "length"],
+  "vehicles": {
+    "sports-car-01": [7000, 1200, 700, 50000, 10, 4382],
+    "sedan-01": [6000, 750, 600, 40000, 23, 4630],
+    "hatchback-01": [5500, 700, 600, 40000, 23, 4235],
+    "suv-01": [5800, 700, 550, 35000, 11, 4926],
+    "station-wagon-01": [5900, 600, 425, 35000, 19, 4789],
+    "limousine-01": [6100, 650, 500, 30000, 8, 5889],
+    "scooter-01": [5000, 850, 500, 37000, 20, 3013],
+    "taxi-01": [6500, 800, 650, 45000, 32, 4814],
+    "hybrid-01": [5200, 800, 650, 39000, 10, 4191]
+  }
+}

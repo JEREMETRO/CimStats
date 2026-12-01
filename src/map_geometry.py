@@ -25,7 +25,7 @@ import time
 
 from map_model import (GroupCount, GroupFunctionCount, MapBuilding, MapRoad, MapRoute, MapSnapshot,
                        MapStop, MapLane, MapJunction, MapJunctionConnection, RouteDirection, polygon_area,
-                       BuildingServiceLines, RouteService, ServiceTimetable)
+                       BuildingServiceLines, RouteService, ServiceTimetable, MapCorridorSegment)
 from map_analysis import infer_direction
 from display_rules import format_line_name
 from map_route_metrics import saved_leg_map_length
@@ -44,7 +44,7 @@ def probe_script():
 
 
 PROJECT = runtime_root()
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 18
 SOCIAL_GROUPS = ('BlueCollar','WhiteCollar','Student','BusinessPeople','Pensioner','Tourist')
 
 
@@ -376,9 +376,10 @@ def select_lane_chain(references,roads,connections,mode=None):
     return best[1],best[2],()
 
 
-def route_leg(references, roads, start=None, end=None, *, connections=None, mode=None, lane_selection=None, geometry_cache=None):
+def route_leg(references, roads, start=None, end=None, *, connections=None, mode=None, lane_selection=None,
+              geometry_cache=None, road_spans=None, junction_paths=None, corridor_segments=None):
     """Keep every real curve; clip only endpoint roads, never bridge a gap."""
-    paths=[]; issues=[]; previous=None; source_indices=[]
+    paths=[]; issues=[]; previous=None; source_indices=[]; source_curves=[]; source_connectors=[]
     lane_indices=selected_connections=None
     if lane_selection is not None:
         lane_indices,selected_connections=lane_selection
@@ -421,9 +422,14 @@ def route_leg(references, roads, start=None, end=None, *, connections=None, mode
                     current=((connector[-1][-1],)+current[0][1:],)+current[1:]
                 else: issues.append(f"lane_connection_end_gap:{c['id']}")
             paths.extend(connector); source_indices.extend([index-.5]*len(connector))
+            source_curves.extend([None]*len(connector))
+            source_connectors.extend((c['id'], j) for j in range(len(connector)))
         paths.extend(current); source_indices.extend([index]*len(current))
+        source_curves.extend(range(len(current)-1,-1,-1) if reverse else range(len(current)))
+        source_connectors.extend([None]*len(current))
     if not paths:
         return (),tuple(issues or ['empty_path'])
+    unclipped=tuple(paths)
     # Endpoint projection is restricted to the actual first/last referenced
     # roads. Missing endpoint roads cannot be silently replaced by another.
     lo,hi=0,len(paths)-1
@@ -456,6 +462,64 @@ def route_leg(references, roads, start=None, end=None, *, connections=None, mode
             _,j,p=start_projection; paths[lo]=(p,)+paths[lo][j+1:]
         if end_projection:
             _,j,p=end_projection; paths[hi]=paths[hi][:j+1]+(p,)
+    if junction_paths is not None:
+        junction_paths.extend(paths[i] for i in range(lo, hi + 1)
+                              if source_curves[i] is None and len(paths[i]) > 1)
+    if corridor_segments is not None:
+        def chainages(path):
+            values=[0.]
+            for a,b in zip(path,path[1:]):values.append(values[-1]+math.dist(a,b))
+            return values
+        for i in range(lo,hi+1):
+            path=paths[i]
+            if len(path)<2:continue
+            if source_connectors[i] is not None:
+                identity,curve=source_connectors[i]
+                corridor_segments.append(MapCorridorSegment('junction',identity,curve,None,
+                                                            tuple(chainages(path)),path))
+                continue
+            ref=references[source_indices[i]]
+            road=roads.get(ref['id']) or roads.get(str(ref['id']))
+            centre=_road_paths(road,geometry_cache=geometry_cache)[source_curves[i]]
+            offsets=chainages(centre)
+            if ref.get('reverse'):offsets=offsets[::-1]
+            native=unclipped[i]
+            def offset(projection):
+                _,j,projected=projection
+                length=math.dist(native[j],native[j+1])
+                fraction=math.dist(native[j],projected)/length if length else 0
+                return offsets[j]+fraction*(offsets[j+1]-offsets[j])
+            if i==lo==hi and start_projection and end_projection:
+                first,last=start_projection[1],end_projection[1]
+                offsets=[offset(start_projection),*offsets[first+1:last+1],offset(end_projection)]
+            else:
+                if i==lo and start_projection:
+                    offsets=[offset(start_projection),*offsets[start_projection[1]+1:]]
+                if i==hi and end_projection:
+                    offsets=[*offsets[:end_projection[1]+1],offset(end_projection)]
+            lane=lane_indices[source_indices[i]] if lane_indices is not None else None
+            corridor_segments.append(MapCorridorSegment('road',ref['id'],source_curves[i],lane,
+                                                        tuple(offsets),path))
+    if road_spans is not None and not issues:
+        def distance(point, centre):
+            if point == centre[0]:
+                return 0.
+            if point == centre[-1]:
+                return sum(math.dist(a,b) for a,b in zip(centre,centre[1:]))
+            _, index, projected = _project(point, centre)
+            return sum(math.dist(a,b) for a,b in zip(centre[:index],centre[1:index+1])) + math.dist(centre[index], projected)
+
+        for path_index in range(lo, hi + 1):
+            path = paths[path_index]
+            curve = source_curves[path_index]
+            if len(path) < 2 or curve is None:
+                continue
+            ref = references[source_indices[path_index]]
+            road = roads.get(ref['id']) or roads.get(str(ref['id']))
+            centre = _road_paths(road, geometry_cache=geometry_cache)[curve]
+            a, b = sorted((distance(path[0], centre), distance(path[-1], centre)))
+            if b - a > .01:
+                road_spans.append((ref['id'], curve, bool(ref.get('reverse')), round(a,2), round(b,2)))
     return tuple(p for p in paths[lo:hi+1] if len(p)>1),tuple(issues)
 
 
@@ -548,6 +612,58 @@ def direction_worker_main(config_path):
     os.replace(staging,target)
 
 
+def _inside_depot_footprint(point, polygon):
+    x, _, z = point
+    crossings = 0
+    for (a, _, u), (b, _, v) in zip(polygon, polygon[1:] + polygon[:1]):
+        if (u > z) != (v > z) and x < a + (z-u) * (b-a) / (v-u):
+            crossings += 1
+    return crossings % 2 == 1
+
+
+def _depot_turnaround(route, depots, stops, access_roads):
+    direct = [index for index, stop in enumerate(route.stop_ids[1:-1], 1)
+              if stop in depots and stop != route.depot_id]
+    if direct:
+        return direct[0] if len(direct) == 1 else None
+
+    candidates = []
+    for index, (incoming, outgoing) in enumerate(zip(route.leg_road_spans, route.leg_road_spans[1:]), 1):
+        if not incoming or not outgoing or not 0 < index < len(route.stop_ids)-1:
+            continue
+        arrival, departure = incoming[-1], outgoing[0]
+        if arrival[0] not in access_roads or arrival[:2] != departure[:2] or arrival[2] == departure[2]:
+            continue
+        stop = stops.get(route.stop_ids[index])
+        if stop is None or stop.can_stop is not False:
+            continue
+        sites = [depot.id for depot in depots.values()
+                 if len(depot.polygon) >= 3 and _inside_depot_footprint(stop.position, depot.polygon)]
+        if len(sites) == 1 and sites[0] != route.depot_id:
+            candidates.append(index)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def restore_depot_turnarounds(snapshot, *, native_depot_ids=()):
+    """Use an interior depot occurrence or the reversal of its saved access road."""
+    depot_ids = set(native_depot_ids) | {route.depot_id for route in snapshot.routes}
+    depots = {building.id: building for building in snapshot.buildings
+              if building.id in depot_ids or '-depot-' in building.asset_id}
+    access_roads = {road.id for road in snapshot.roads if road.asset_id.startswith('depot-road')}
+    stops = {stop.id: stop for stop in snapshot.stops}
+    new_routes = []
+    for route in snapshot.routes:
+        index = _depot_turnaround(route, depots, stops, access_roads) if route.depot_id is not None else None
+        if index is not None and (route.direction.kind, route.direction.terminal_index) != ('roundtrip', index):
+            route = replace(route, direction=RouteDirection('roundtrip', index, terminal_rule='depot_turnaround'))
+        new_routes.append(route)
+    new_stops = tuple(replace(stop, can_stop=False) if stop.id in depots and stop.can_stop is not False else stop
+                      for stop in snapshot.stops)
+    if all(a is b for a, b in zip(new_routes, snapshot.routes)) and all(a is b for a, b in zip(new_stops, snapshot.stops)):
+        return snapshot
+    return replace(snapshot, routes=tuple(new_routes), stops=new_stops)
+
+
 def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None, *, direction_worker_dir=None):
     # Scope memoization to this immutable extraction. Repeated saved road/lane
     # references share exact samples without persisting or modifying raw input.
@@ -610,7 +726,7 @@ def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None,
             if s.get('position') is not None:
                 stops[s['id']]=MapStop(s['id'],s.get('name',''),tuple(s['position']),
                                       s.get('can_stop',getattr(stops.get(s['id']),'can_stop',None)))
-        issues=[]; legs=[]; analysis_legs=[]; depot_paths=[];depot_leg_paths=[]
+        issues=[]; legs=[]; analysis_legs=[]; depot_paths=[];depot_leg_paths=[];leg_road_spans=[];leg_corridor_segments=[]
         raw_legs=line.get('legs',())
         # Solve all operating legs together. The same saved road at a stop
         # must retain the same allowed lane; independent per-leg choices can
@@ -649,18 +765,24 @@ def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None,
             _check(cancelled)
             index=i+1 if has_depot else i
             if index>=len(raw_legs):
-                legs.append(()); analysis_legs.append(()); issues.append(f'missing_leg:{index}'); continue
+                legs.append(()); analysis_legs.append(()); leg_road_spans.append(()); leg_corridor_segments.append(()); issues.append(f'missing_leg:{index}'); continue
             if a.get('position') is None or b.get('position') is None:
-                legs.append(()); analysis_legs.append(()); issues.append(f'missing_stop_position:{i}'); continue
+                legs.append(()); analysis_legs.append(()); leg_road_spans.append(()); leg_corridor_segments.append(()); issues.append(f'missing_stop_position:{i}'); continue
             leg=raw_legs[index]
+            corridor_segments=[]
             p,di=route_leg(leg.get('roads',()),raw_roads,a['position'],b['position'],
                            connections=connection_lookup if 'junctions' in data else None,mode=line.get('mode'),
-                           lane_selection=lane_selections.get(index),geometry_cache=geometry_cache)
+                           lane_selection=lane_selections.get(index),geometry_cache=geometry_cache,
+                           corridor_segments=corridor_segments if not leg.get('dirty') else None)
             legs.append(p)
+            leg_corridor_segments.append(tuple(corridor_segments))
             # Direction identifies the canonical saved road corridor, not an
             # arbitrary legal lane selected for map display. Lane offsets and
             # the selected turn arc must not move a business terminal index.
-            canonical,_=route_leg(leg.get('roads',()),raw_roads,a['position'],b['position'],geometry_cache=geometry_cache)
+            spans=[]
+            canonical,_=route_leg(leg.get('roads',()),raw_roads,a['position'],b['position'],geometry_cache=geometry_cache,
+                                  road_spans=spans if not leg.get('dirty') else None)
+            leg_road_spans.append(tuple(spans))
             analysis_legs.append(canonical)
             issues.extend(f'leg:{index}:{d}' for d in di)
             if leg.get('dirty'):
@@ -684,7 +806,8 @@ def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None,
                                depot_leg_paths=tuple(depot_leg_paths),depot_id=depot['id'] if depot else None,
                                depot_name=depot.get('name','') if depot else '',
                                depot_position=tuple(depot['position']) if depot and depot.get('position') is not None else None,
-                               leg_duration_ticks=tuple(line.get('leg_duration_ticks',()))[1:-1] if has_depot else ()))
+                               leg_duration_ticks=tuple(line.get('leg_duration_ticks',()))[1:-1] if has_depot else (),
+                               leg_road_spans=tuple(leg_road_spans),leg_corridor_segments=tuple(leg_corridor_segments)))
     if direction_jobs:
         if direction_worker_dir is None:
             directions={index:infer_direction(points,legs,names,lambda:_check(cancelled))
@@ -697,8 +820,9 @@ def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None,
     allpoints.extend(b.position for b in buildings)
     allpoints.extend(j.position for j in junctions)
     bounds=(min(p[0] for p in allpoints),min(p[2] for p in allpoints),max(p[0] for p in allpoints),max(p[2] for p in allpoints)) if allpoints else (0.,0.,1.,1.)
-    return MapSnapshot(tuple(roads),tuple(buildings),tuple(stops.values()),tuple(routes),source_hash,asset_signature,
-                       tuple(dict.fromkeys(diagnostics)),bounds,SCHEMA_VERSION,tuple(junctions))
+    snapshot = MapSnapshot(tuple(roads),tuple(buildings),tuple(stops.values()),tuple(routes),source_hash,asset_signature,
+                           tuple(dict.fromkeys(diagnostics)),bounds,SCHEMA_VERSION,tuple(junctions))
+    return restore_depot_turnarounds(snapshot, native_depot_ids=depots)
 
 
 def _decode_snapshot(d):
@@ -728,6 +852,11 @@ def _decode_snapshot(d):
                                       'depot_map_length_units':tuple(r.get('depot_map_length_units',())),
                                       'stop_arrival_offsets_ticks':tuple(r.get('stop_arrival_offsets_ticks',())),
                                       'leg_duration_ticks':tuple(r.get('leg_duration_ticks',())),
+                                      'leg_road_spans':tuple(tuple(tuple(span) for span in leg)
+                                                             for leg in r.get('leg_road_spans',())),
+                                      'leg_corridor_segments':tuple(tuple(MapCorridorSegment(**(segment|{
+                                          'chainages':tuple(segment['chainages']),'path':paths((segment['path'],))[0]}))
+                                          for segment in leg) for leg in r.get('leg_corridor_segments',())),
                                       'depot_leg_paths':tuple(paths(p) for p in r.get('depot_leg_paths',())),
                                       'depot_position':tuple(r['depot_position']) if r.get('depot_position') is not None else None})))
     return MapSnapshot(**(d|{'roads':roads,'buildings':buildings,'stops':stops,'routes':tuple(routes),
@@ -883,6 +1012,7 @@ class MapGeometryService:
                 with gzip.open(target,'rt',encoding='utf-8') as f: snapshot=_decode_snapshot(json.load(f))
                 if (snapshot.source_hash,snapshot.asset_signature,snapshot.schema_version)!=(source_hash,asset_signature,SCHEMA_VERSION):
                     raise ValueError('Cache identity mismatch')
+                snapshot = restore_depot_turnarounds(snapshot)
                 _check(cancelled)
                 with self._lock: self._memory[key]=snapshot
                 return snapshot
@@ -1174,6 +1304,7 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None):
                     timetables=None if tables is None else [dict(
                         active_days=optional_int(tt, 'm_activeDays'), start_tick=optional_int(tt, 'm_startTime'),
                         end_tick=optional_int(tt, 'm_endTime'), interval_tick=optional_int(tt, 'm_interval'),
+                        preferred_size=optional_int(tt, 'm_preferSize'),
                         departure_ticks=None if field(tt, 'm_rows') is None else [optional_int(row, 'm_departure')
                             for row in array(field(tt, 'm_rows'))]) for tt in array(tables)])
     rules=field(field(root,'m_rulesetManagerData'),'m_ruleset')

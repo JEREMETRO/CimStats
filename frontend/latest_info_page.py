@@ -716,9 +716,9 @@ class LatestInfoPage(QWidget):
             combo.blockSignals(False)
 
     def set_session(self, data: dict):
-        from line_query_page import line_query_name
+        from line_names import line_name_map
         lines = data.get('lines') or ()
-        self._line_display_names = {str(line.get('key') or ''): line_query_name(line, lines) for line in lines}
+        self._line_display_names = line_name_map({str(line.get('key') or ''): line for line in lines}, all_lines=lines)
         from stats_motion import settle_surface_motion
         settle_surface_motion(self.board)
         self._workbook_availability = (False, False)

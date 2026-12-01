@@ -1,7 +1,7 @@
 {
   "date": "2026-10-02",
   "scope": "License/notice texts only; selected from actual old EXE matching components, not all installed Python distributions",
-  "license_count": 68,
+  "license_count": 69,
   "files": [
     {
       "source_candidate": "new-files/third_party_licenses/beautifulsoup4-4.14.3.dist-info/licenses/LICENSE",
@@ -806,6 +806,16 @@
       "bytes": 7651,
       "reason": "Selected Qt open-source GPL/LGPL full standard texts",
       "upstream": "Existing exact EXE license text; Qt official 6.11 licensing"
+    },
+    {
+      "package": "dncil",
+      "version": "1.0.2",
+      "source_candidate": "dncil-1.0.2.dist-info/LICENSE.txt",
+      "destination": "third_party_licenses/dncil-1.0.2.dist-info/LICENSE.txt",
+      "sha256": "525eeef1d2b742f2ec268278d5f135882b4b726b941cbe969019a56f405ffc90",
+      "bytes": 11349,
+      "reason": "Runtime IL reader used by planning input decoding; exact installed package license retained",
+      "upstream": []
     }
   ],
   "excluded": [

@@ -92,6 +92,7 @@ class ServiceTimetable:
     end_tick: int | None = None
     interval_tick: int | None = None
     departure_ticks: tuple[int | None, ...] | None = None
+    preferred_size: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +163,18 @@ class RouteDirection:
     terminal_rule: str = 'geometry'
 
 @dataclass(frozen=True, slots=True)
+class MapCorridorSegment:
+    # road: object_id is road ID, curve is its curve index.
+    # junction: object_id is directed connection ID, curve indexes connection.paths.
+    kind: str
+    object_id: int
+    curve: int
+    lane: int | None
+    chainages: tuple[float, ...]
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
 class MapRoute:
     id: int
     name: str
@@ -194,6 +207,10 @@ class MapRoute:
     # Game-formula operating-leg times, independent of the saved arrival cache.
     # Empty/None entries mean unavailable, never a proportional full-line split.
     leg_duration_ticks: tuple[int | None, ...] = ()
+    # Each saved operating leg retains road ID, curve index, direction and
+    # clipped distance bounds along the forward centreline in native metres.
+    leg_road_spans: tuple[tuple[tuple[int, int, bool, float, float], ...], ...] = ()
+    leg_corridor_segments: tuple[tuple[MapCorridorSegment, ...], ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class MapSnapshot:
@@ -205,7 +222,7 @@ class MapSnapshot:
     asset_signature: str = ''
     diagnostics: tuple[str, ...] = ()
     bounds: tuple[float, float, float, float] = (0., 0., 1., 1.)
-    schema_version: int = 14
+    schema_version: int = 18
     junctions: tuple[MapJunction, ...] = ()
 
 class MapModel:

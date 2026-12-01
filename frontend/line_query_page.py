@@ -3,7 +3,8 @@ from PySide6.QtCore import Qt, QRect, QPropertyAnimation, QVariantAnimation, QEa
 from PySide6.QtGui import QAction, QPainter, QFont, QColor, QFontMetrics
 import re
 from decimal import Decimal
-from display_rules import format_number, display_mode
+from display_rules import format_number
+from line_names import line_query_name
 from PySide6.QtWidgets import (QWidget, QLabel, QVBoxLayout, QHBoxLayout, QGridLayout,
     QScrollArea, QSizePolicy, QHeaderView, QTableWidget, QFrame, QStyle, QStyleOptionButton,
     QStyleOptionViewItem, QStyleOptionHeader, QToolTip)
@@ -131,65 +132,6 @@ def shown(value, unit=''):
     else:
         text = str(value)
     return text + ((' ' + unit) if unit else '')
-
-
-def _numbered_line_name(line):
-    """Recognize whole numbered templates only, never digits inside a custom name."""
-    mode = display_mode(line.get('运输制式', ''))
-    name = str(line.get('线路名称') or '').strip()
-    if not name:
-        number = line.get('线路号')
-        name = str(number) if number is not None and number != '' else ''
-    raw_mode = str(line.get('运输制式') or '').strip()
-    prefixes = {mode, raw_mode}
-    if mode == '单轨':
-        prefixes.add('单轨列车')
-    prefix = next((value for value in sorted(prefixes, key=len, reverse=True)
-                   if value and name.startswith(value)), '')
-    candidate = name[len(prefix):].strip() if prefix else name
-    match = re.fullmatch(r'(\d+[A-Za-z]?)(路|号线)?', candidate)
-    return mode, name, match.groups() if match else None
-
-
-def _line_company_identity(line):
-    identity = line.get('公司标识')
-    if identity is not None and identity != '':
-        return ('id', str(identity))
-    return ('name', str(line.get('原始公司名称') or line.get('公司名称') or ''))
-
-
-def line_query_name(line, all_lines=None):
-    """Display-only numbering within the complete save's company context.
-
-    Keep the source dictionary and the shared workbook formatter untouched.
-    A filtered subset must not replace ``all_lines`` when checking collisions.
-    """
-    mode, original, numbered = _numbered_line_name(line)
-    if numbered is None:
-        return original
-    identifier, suffix = numbered
-    if mode == '公交':
-        # Letter route codes already carry their established identity, e.g. 812E.
-        return identifier if not identifier.isdigit() and suffix is None else identifier + '路'
-    known_modes = {'有轨电车', '无轨电车', '地铁', '单轨', '水上巴士'}
-    if mode not in known_modes:
-        return original
-    company = _line_company_identity(line)
-    collision = False
-    for other in all_lines or ():
-        if _line_company_identity(other) != company:
-            continue
-        other_mode, _, other_numbered = _numbered_line_name(other)
-        if (other_numbered is not None and other_mode != mode
-                and other_mode in known_modes | {'公交'}
-                and other_numbered[0].casefold() == identifier.casefold()):
-            collision = True
-            break
-    if collision:
-        return mode + identifier + '号线'
-    if mode in ('地铁', '单轨') and identifier.isdigit():
-        return identifier + '号线'
-    return identifier + (suffix or ('路' if identifier.isdigit() else ''))
 
 
 def line_display_value(line, key, all_lines=None):

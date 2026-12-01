@@ -30,6 +30,11 @@ if len(sys.argv) == 3 and sys.argv[1] == '--map-direction-worker':
     direction_worker_main(sys.argv[2])
     raise SystemExit(0)
 
+if len(sys.argv) == 3 and sys.argv[1] == '--map-planning-native-worker':
+    from map_planning_native import worker_main
+    worker_main(sys.argv[2])
+    raise SystemExit(0)
+
 FRONTEND = ROOT / "frontend"
 if str(FRONTEND) not in sys.path:
     sys.path.insert(0, str(FRONTEND))

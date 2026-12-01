@@ -16,6 +16,7 @@ from stats_controls import configure_navigation_pivot
 from map_canvas import MapCanvas, ROAD_STYLES, MapSearchResult
 from map_icon import MAP_ICON
 from map_panels import MapPanelSet
+from map_planning_ui import PlanningController
 from map_docking import MapDockHost
 from map_model import MapSnapshot, road_display_level
 from map_query import MapQuery, stats_from_session, stats_input_from_session
@@ -40,15 +41,21 @@ class MapWorker(QThread):
     def __init__(self, generation, source, cache, parent=None):
         super().__init__(parent)
         self.generation, self.source, self.cache = generation, source, cache
+        self.managed_root = None
 
     def run(self):
+        from app_paths import retain_map_snapshots
         from map_geometry import MapGeometryService, MapCancelled
+        from map_snapshot_store import load_snapshot
         from background_work import CooperativeCancellation
         cancelled = CooperativeCancellation(self.isInterruptionRequested)
 
         try:
-            snapshot = MapGeometryService(cache_dir=self.cache).load(
-                self.source, cancelled, use_disk_cache=False)
+            options = {'cache_dir': self.cache}
+            if self.managed_root is not None:
+                options['managed_root'] = self.managed_root
+            snapshot = load_snapshot(MapGeometryService(**options), self.source, self.cache, cancelled)
+            retain_map_snapshots(self.cache, snapshot)
             if not self.isInterruptionRequested():
                 self.completed.emit(self.generation, snapshot)
         except MapCancelled:
@@ -183,6 +190,9 @@ class _MapSurface(QWidget):
         strip_height=self.canvas.legend_strip_height(self.width())
         plot_height=max(0,self.height()-strip_height)
         self.canvas.setGeometry(0,0,self.width(),plot_height)
+        planning_overlay = getattr(self.canvas, '_planning_overlay', None)
+        if planning_overlay is not None:
+            planning_overlay.setGeometry(self.canvas.geometry())
         self.legend_strip.setGeometry(0,plot_height,self.width(),strip_height)
         self.legend_strip.setVisible(strip_height>0)
         self.loading.setGeometry(0,0,self.width(),min(4,plot_height))
@@ -375,11 +385,14 @@ class MapPage(QWidget):
         layout.setContentsMargins(0,0,0,8)
         layout.setSpacing(0)
         self.canvas=MapCanvas()
+        if self.cache_dir is not None and self.cache_dir.name == 'map-snapshots':
+            self.canvas._runtime_scene_cache = self.cache_dir.parent / 'map-render'
         if hasattr(self.canvas, 'frame_ready'):
             self.canvas.frame_ready.connect(self._frame_ready)
         if hasattr(self.canvas, 'render_failed'):
             self.canvas.render_failed.connect(self._render_failed)
         self.surface=_MapSurface(self.canvas, search=self.search, focus=self._focus_search, defer_search=self._defer_search)
+        self.planning=PlanningController(self)
         building_clicked=getattr(self.canvas,'buildingClicked',None)
         if building_clicked is not None:building_clicked.connect(self.show_building)
         self.panel_set=MapPanelSet(self)
@@ -461,6 +474,7 @@ class MapPage(QWidget):
         else:
             self.planning_panel=PlanningPanel(self)
             self.planning_panel.set_popup_host(self.surface)
+            self.planning.bind_panel(self.planning_panel)
             self.planning_panel.selectionChanged.connect(lambda value:self._preset_changed('planning',selected_ids=set(value)))
             self.planning_panel.buildingViewChanged.connect(lambda value:self._preset_changed('planning',building_view=value))
             self.planning_panel.buildingClassesChanged.connect(lambda value:self._preset_changed('planning',building_classes=set(value)))
@@ -492,6 +506,7 @@ class MapPage(QWidget):
                 if menu is not None:menu.hide()
             self.dock.set_content(self._placeholders[self.preset])
             self.preset=preset
+            self.planning.set_active(preset=='planning')
             self.dock=host
             host.set_content(self.surface)
             self.dock_stack.setCurrentWidget(host)
@@ -552,11 +567,12 @@ class MapPage(QWidget):
                 self.planning_panel.set_options(self._panel_options)
                 self._planning_options=self._panel_options
 
-    def _current_state(self):
-        if self.preset=='network':return self.panel_set.state()
+    def _current_state(self,preset=None):
+        preset=preset or self.preset
+        if preset=='network':return self.panel_set.state()
         state=deepcopy(self._network_defaults)
-        own=self.presets.state(self.preset)['query']
-        if self.preset=='single':
+        own=self.presets.state(preset)['query']
+        if preset=='single':
             state.update(manual_line_ids=[] if own['route_id'] is None else [own['route_id']],
                          direction=own['direction'],deadhead=own['deadhead'],distinguish_directions=True)
         else:
@@ -564,10 +580,18 @@ class MapPage(QWidget):
                          building_classes=own['building_classes'],building_emphasis=own['building_emphasis'])
         return state
 
+    def _prepare_preset_base(self,preset,query,*,cache_only=False):
+        if preset==self.preset:return
+        state=self._current_state(preset)
+        result=query.select(state)
+        options=dict(self.canvas.options)
+        options.update((key,value) for key,value in state.items() if key in options)
+        options.update(building_colors=result.building_colors,building_classes=None,building_uses=None)
+        self.canvas.prepare_background_base(result.snapshot,options,cache_only=cache_only)
+
     def _presentation_catalog(self):
         """One save-local catalog for every search, independent of map filters."""
         from report_model import display_company
-        from map_line_labels import resolve_line_labels
         routes=self.query.snapshot.routes if self.query is not None else ()
         companies={str(row['公司标识']):display_company(row.get('公司名称',''))
                    for row in self.session.get('companies',()) if row.get('公司标识') is not None}
@@ -586,8 +610,7 @@ class MapPage(QWidget):
             passengers=getattr(self.query.stats.get(route.id),'passengers',None),
             opened_at=getattr(self.query.stats.get(route.id),'opened_at',None),
             scheduled_departures=getattr(self.query.stats.get(route.id),'scheduled_departures',None)) for route in routes)
-        labels=resolve_line_labels(self._presentation_routes)
-        for route in self._presentation_routes:route['display_label']=labels[route['id']]
+        for route in self._presentation_routes:route['display_label']=self.query.line_labels[route['id']]
         return self._presentation_routes
 
     def search(self,text):
@@ -663,17 +686,22 @@ class MapPage(QWidget):
 
     def show_building(self,building_id,global_pos):
         if self.preset!='planning' or self._snapshot is None:return False
-        building=next((b for b in self._snapshot.buildings if b.id==building_id),None)
+        building=self.planning.building(building_id)
         if building is None:return False
         source=getattr(building,'service_lines',None)
         known=bool(source is not None and source.known)
-        route_by_id={route['id']:route for route in self._presentation_catalog()}
+        catalog=self._presentation_catalog()
+        if getattr(self,'_building_menu_catalog',None) is not catalog:
+            self._building_menu_catalog=catalog
+            self._building_menu_routes={route['id']:route for route in catalog}
+        route_by_id=self._building_menu_routes
         ids=tuple(dict.fromkeys(source.route_ids)) if known else ()
         candidates=[route_by_id[identity] for identity in ids if identity in route_by_id] if known else None
         unresolved=tuple(getattr(source,'unresolved_refs',()))+tuple(identity for identity in ids if identity not in route_by_id)
         self.planning_panel.open_building_menu(building,candidates,
             self.presets.state('planning')['query']['selected_ids'],global_pos,
-            source_known=known,unresolved_refs=unresolved)
+            source_known=known,unresolved_refs=unresolved,planning_available=self.planning.available,
+            building_name=self.planning.building_name(building_id))
         return True
 
     def _close_building_menu(self):
@@ -682,6 +710,8 @@ class MapPage(QWidget):
 
     def set_session(self, session):
         self._flush_view_save()
+        self.canvas.cancel_base_preparation()
+        self.planning.set_session(session or {})
         if self._route_export_dialog is not None:
             self._route_export_dialog.reject()
         self._close_building_menu()
@@ -709,7 +739,7 @@ class MapPage(QWidget):
         self._awaiting_frame=False
         self._panel_presentation=None
         self.canvas.set_snapshot(MapSnapshot())
-        self.canvas.set_options(legend_items=())
+        self.canvas.set_options(legend_items=(),route_labels={})
         self.surface.set_loading(False)
         self.status.clear()
         self.presets.load(self.save_token[0])
@@ -729,13 +759,16 @@ class MapPage(QWidget):
             if self.isVisible():self.surface.set_loading(True)
         elif self.isVisible():self.ensure_loaded()
 
-    def start_prefetch(self, source):
+    def start_prefetch(self, source, *, managed_root=None):
         """Read the map alongside the statistics parser for this save."""
         self.cancel_prefetch()
         self._prefetch_path=Path(source)
         self._requested=True
+        if self._prefetch_path.is_file():
+            self.planning.prefetch_save(self._prefetch_path, managed_root)
         if self.isVisible():self.surface.set_loading(True)
         worker=MapWorker(self._generation,self._prefetch_path,self.cache_dir,self)
+        worker.managed_root=managed_root
         self.workers.append(worker)
         worker.completed.connect(self._loaded)
         worker.failed.connect(self._failed)
@@ -744,6 +777,8 @@ class MapPage(QWidget):
 
     def cancel_prefetch(self):
         self._close_building_menu()
+        self.canvas.cancel_base_preparation()
+        self.planning.set_session({})
         self.surface._collapse_search()
         self._stats_worker=None
         self.surface.results.clear()
@@ -763,7 +798,7 @@ class MapPage(QWidget):
         self._awaiting_frame=False
         self._panel_presentation=None
         self.canvas.set_snapshot(MapSnapshot())
-        self.canvas.set_options(legend_items=())
+        self.canvas.set_options(legend_items=(),route_labels={})
         self._sync_preset_panels()
         self.surface.set_loading(False)
         self.status.clear()
@@ -775,11 +810,15 @@ class MapPage(QWidget):
         self._requested=True
         self.surface.set_loading(True)
         worker=MapWorker(self._generation,source,self.cache_dir,self)
+        worker.managed_root=self.session.get('managed_root')
         self.workers.append(worker)
         worker.completed.connect(self._loaded)
         worker.failed.connect(self._failed)
         worker.finished.connect(self._worker_finished)
         worker.start()
+
+    def map_preparation_pending(self):
+        return self.planning.warming or self.canvas.base_preparation_pending
 
     @Slot()
     def _worker_finished(self):
@@ -874,13 +913,15 @@ class MapPage(QWidget):
     def set_snapshot(self,snapshot,*,stats=None):
         self._prepare_hidden_layout()
         self._snapshot=snapshot
+        self.planning.set_snapshot(snapshot)
         self._switching=True
         self._awaiting_frame=self._requested and any((snapshot.roads,snapshot.buildings,snapshot.routes,snapshot.stops))
         if not self._awaiting_frame:
             self.surface.set_loading(False)
         self.query=MapQuery(snapshot,stats_from_session(self.session,snapshot.routes) if stats is None else stats,
                             company_ids=(str(company['公司标识']) for company in self.session.get('companies',())
-                                         if company.get('公司标识') is not None))
+                                         if company.get('公司标识') is not None),
+                            lines=self.session.get('lines') or ())
         options=self.query.panel_options(self.session,self.panel_set.state())
         names={'express':'高速路／快速路','arterial':'主干路','secondary':'次干路','local':'支路',
                'pedestrian':'步行道路','track':'独立轨道','unknown':'未分类'}
@@ -896,6 +937,8 @@ class MapPage(QWidget):
         self._apply_current()
         self._restore_view()
         self._switching=False
+        for preset in ('single','network','planning'):
+            self._prepare_preset_base(preset,self.query,cache_only=preset!='planning')
         self._consume_pending_route()
         self._consume_pending_search()
 
@@ -916,6 +959,15 @@ class MapPage(QWidget):
     def _render_failed(self, message):
         self._failed(self._generation,message)
 
+    def abort_open_preparation(self, message):
+        """Retire timed-out map work so reopening can retry the current save."""
+        self._generation += 1
+        for worker in self.workers:
+            worker.requestInterruption()
+        self._stats_worker = None
+        self.canvas.cancel_base_preparation()
+        self._failed(self._generation, message)
+
     def apply_state(self,state):
         if state!=self.panel_set.state():self.panel_set.set_state(state)
         self.presets.update('network',query=self.panel_set.state())
@@ -934,9 +986,11 @@ class MapPage(QWidget):
         self.canvas.set_snapshot(self.result.snapshot)
         options={key:value for key,value in state.items() if key in self.canvas.options}
         options.update(route_colors=self.result.route_colors,building_colors=self.result.building_colors,
+                       route_labels=self.query.line_labels,
                        legend_items=self.query.legend_items(state,self.result),
                        building_classes=None,building_uses=None)
         self.canvas.set_options(**options)
+        self.canvas.prepare_open_gpu()
         if self.preset=='network':
             presentation=self._network_presentation(state,self.result.building_emphasis)
             if presentation!=self._panel_presentation:
@@ -959,7 +1013,7 @@ class MapPage(QWidget):
             metrics=(selected_route_metrics(route,state['direction'],state['deadhead'],
                 whole_duration_minutes=optional_number(line_display_value(line,'单程时间',lines)) if line else None,
                 whole_length_km=optional_number(line_display_value(line,'地图里程',lines)) if line else None,
-                waypoint_ids={stop.id for stop in self.query.snapshot.stops if stop.can_stop is False})
+                waypoint_ids=self.query.non_passenger_stop_ids)
                 if route is not None else None)
             self.single_panel.set_state(dict(self.presets.state('single')['query'],selected_route_id=identity))
             self.single_panel.set_route(route,facts,
@@ -987,13 +1041,16 @@ class MapPage(QWidget):
         self.ensure_loaded()
 
     def stop_workers(self):
+        self.canvas.cancel_base_preparation()
+        planning_done = self.planning.close()
         self._flush_view_save()
         if self._route_export_dialog is not None:
             self._route_export_dialog.reject()
         for worker in self.workers:worker.requestInterruption()
-        return not any(worker.isRunning() for worker in self.workers)
+        return planning_done and not any(worker.isRunning() for worker in self.workers)
 
     def closeEvent(self,event):
+        self.planning.close()
         self._flush_view_save()
         super().closeEvent(event)
 

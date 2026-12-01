@@ -7,7 +7,7 @@ from math import isfinite, dist
 from types import MappingProxyType
 from datetime import datetime, timedelta
 from map_model import MapSnapshot, SOCIAL_GROUPS, BuildingFunctionValues, building_function_values
-from map_visibility import operating_paths, visible_route_stop_ids
+from map_visibility import non_passenger_stop_ids, operating_paths, visible_route_stop_ids
 from display_rules import display_map_km
 from report_model import display_company
 from map_line_labels import resolve_line_labels
@@ -57,6 +57,13 @@ def optional_number(value):
         return result if isfinite(result) else None
     except (TypeError, ValueError):
         return None
+
+
+def within_bounds(value, minimum, maximum):
+    if value is None:
+        return minimum is None and maximum is None
+    return not ((minimum is not None and value < minimum)
+                or (maximum is not None and value > maximum))
 
 
 def stats_input_from_session(session):
@@ -241,17 +248,20 @@ def _function_view(values, view):
 
 
 class MapQuery:
-    def __init__(self, snapshot, stats=None, *, company_ids=()):
+    def __init__(self, snapshot, stats=None, *, company_ids=(), lines=()):
         # Waterbus saves do not expose usable operational route geometry.
         # Exclude only the map feature; retain the original statistics/session.
         self.snapshot = replace(snapshot, routes=tuple(route for route in snapshot.routes
                                 if canonical_key('mode',route.mode) != 'waterbus'))
         self.stats = dict(stats or {})
+        self._departures_maximum = max((value.scheduled_departures for value in self.stats.values()
+                                        if value.scheduled_departures is not None), default=0)
         dates={value.simulated_date for value in self.stats.values() if value.simulated_date}
         self._simulated_date=next(iter(dates)) if len(dates)==1 else ''
         sources={value.passenger_source for value in self.stats.values()}
         self._passenger_source=next(iter(sources)) if len(sources)==1 else None
-        self.line_labels = resolve_line_labels(self.snapshot.routes)
+        self.line_labels = resolve_line_labels(snapshot.routes, lines=lines)
+        self.non_passenger_stop_ids = frozenset(non_passenger_stop_ids(snapshot.stops, snapshot.routes))
         self._company_names = {}
         self.line_colors = line_palette(route.id for route in snapshot.routes)
         self.company_colors = company_palette({str(identity) for identity in company_ids}
@@ -373,6 +383,8 @@ class MapQuery:
 
     def select(self, state):
         routes = []
+        passenger_bounds = optional_number(state.get('passenger_min')), optional_number(state.get('passenger_max'))
+        departure_bounds = optional_number(state.get('departures_min')), optional_number(state.get('departures_max'))
         service_matches = self._services_for(state)
         for route in self.snapshot.routes:
             if service_matches is not None and service_matches[route.id] is not True:
@@ -386,12 +398,8 @@ class MapQuery:
                 continue
             if not _selected(state, 'profit_statuses', data.profit_status):
                 continue
-            minimum, maximum = optional_number(state.get('passenger_min')), optional_number(state.get('passenger_max'))
-            if (minimum is not None or maximum is not None) and data.passengers is None:
-                continue
-            if minimum is not None and data.passengers < minimum:
-                continue
-            if maximum is not None and data.passengers > maximum:
+            if (not within_bounds(data.passengers, *passenger_bounds)
+                    or not within_bounds(data.scheduled_departures, *departure_bounds)):
                 continue
             routes.append(route)
         priority = state.get('priority_by', 'passengers')
@@ -474,12 +482,8 @@ class MapQuery:
     def panel_options(self, session=None, state=None, result=None):
         state = state or {}
         if session is not None:
-            names = {str(company['公司标识']):display_company(company.get('公司名称',''))
-                     for company in session.get('companies',())
-                     if company.get('公司标识') is not None}
-            if names != self._company_names:
-                self._company_names = names
-                self.line_labels = resolve_line_labels(self.snapshot.routes, company_names=names)
+            self._company_names = {str(company['公司标识']): display_company(company.get('公司名称', ''))
+                                   for company in session.get('companies', ()) if company.get('公司标识') is not None}
         if self._base_options is None:
             modes = sorted({canonical_key('mode', route.mode) for route in self.snapshot.routes})
             companies = {route.company_id: display_company(route.company_name) for route in self.snapshot.routes}
@@ -510,6 +514,7 @@ class MapQuery:
         service_matches = self._services_for(state)
         return {**base,
                 'simulated_datetime': (session or {}).get('simulation_time'),
+                'departures_maximum':self._departures_maximum,
                 'building_emphasis_effective': (result or self.select(state)).building_emphasis,
                 'lines': [{'id':route.id,'name':route.name,'display_label':self.line_labels[route.id],
                            'number':route.number,'mode':canonical_key('mode',route.mode),

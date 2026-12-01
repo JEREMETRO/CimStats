@@ -2,6 +2,15 @@
 
 CimStats 是 Python 3.12、PySide6 与 PySide6-Fluent-Widgets 桌面应用。保留现有模块边界，不为文档整理改写目录、业务或构建入口。
 
+
+日期弹窗共用 `virtual_calendar_picker.py`，模拟日期轴、时期范围与统计日期弹窗直接调用同一虚拟日历；轴/环的触控与鼠标接收共用 `native_pointer_surface.py`，各业务控件保留自己的日期、时刻和跨日取值域。线路显示名由 `line_names.py` 按完整解析清册建立稳定 ID 名表，查询、地图、班次图与实时页传递同一结果，筛选只改变可见线路。普通解析和模拟的地图画布、图层帧复用、显卡绘制与触控导航使用相同底层模块。
+
+方向判定由 `map_geometry.restore_depot_turnarounds` 统一补齐，识别运营序列中的另一车厂及其接入路折返；首次提取、普通缓存、类型化快照和展示缓存均经过该入口。地图方向选择、分方向里程和站数复用同一判定，非客运身份由 `MapQuery.non_passenger_stop_ids` 汇总，路径点和已确认车库不计为客运车站。
+
+普通窗口适配和浮动地图面板分别共用 `window_workarea.py`、`map_docking.py`；普通线网时段筛选共用 `map_panels.py`。时刻矩阵的完整可见格、绘制和点击使用一致范围。模拟专有的实发日期、时期范围和班次导航保留独立业务域，不替换解析模式的星期计划表。
+
+首次打开存档使用 `MapOpenPreparation` 等待图表与地图首帧；地图独立失败或超时保留已解析数据，并允许重新进入地图重试。模拟运行中的实时数据刷新走独立接口，不等待地图首次准备门控。
+
 ## 数据流
 
 ```text
@@ -53,6 +62,8 @@ CimStats 是 Python 3.12、PySide6 与 PySide6-Fluent-Widgets 桌面应用。保
 [map_model.py](../../src/map_model.py)保存不可变几何与原生方向段数据，[map_query.py](../../frontend/map_query.py)按稳定线路身份接入真实统计，统一计算客流来源、平均间隔口径及盈亏分类；面板、颜色解析器与导出复用查询结果，不各算一套。方向里程采用原生段计数；方向时长优先使用停站到达偏移，失效缓存按原生距离、车型及停站规则逐段复算，保存在同一不可变快照中。全线和方向计算共享 [line_duration.py](../../src/line_duration.py) 的整数公式及同一帧时长入口，绘图几何不作为统计替代。
 
 [map_panels.py](../../frontend/map_panels.py)维护六个筛选块的独立草稿和已应用状态，确认只提交本块，公开状态及预设持久化只含已应用值；程序恢复清除待编辑状态，显示设置即时应用并保留其他草稿。[map_page.py](../../frontend/map_page.py)协调查询、预设、完整目录与结果数量，组件更新不重复解析存档。具体默认值、交互与布局见[地图显示](../requirements/map-display.md)及[控件契约](controls.md)。
+
+[map_frame_layers.py](../../frontend/map_frame_layers.py)在原生地图视口内保留独立底图与带线路标注的精确视角图层，以显卡纹理直接合成统计叠层。传统和模拟页面共用此入口，底图像素缓存与不可变 CPU 场景缓存分别管理自己的资源与失效条件。[map_open_preparation.py](../../frontend/map_open_preparation.py)统一打开存档的地图准备和进度权重；原生首帧在加载期间从隐藏地图页完成，进入页面后复用，地图读取与解析、底图准备与图表准备分别并行。
 
 ## 共享界面与布局
 

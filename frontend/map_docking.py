@@ -322,15 +322,27 @@ class MapDockHost(QWidget):
         self.preview.setGeometry(max(0,self.width()-self._dock_width),0,min(self.width(),self._dock_width),self.height())
         self.preview.show(); self.preview.raise_()
 
+    def _cancel_drag(self):
+        self._press = None
+        self._drag_key = None
+        self.preview.hide()
+
     def eventFilter(self,watched,event):
         key=self._drag_sources.get(watched)
         if key is None or key not in self.frames:return super().eventFilter(watched,event)
         frame=self.frames[key]
+        if event.type() in (QEvent.Type.Hide, QEvent.Type.UngrabMouse, QEvent.Type.WindowDeactivate):
+            if self._drag_key == key:
+                self._cancel_drag()
+            return super().eventFilter(watched,event)
         if event.type()==QEvent.Type.MouseButtonPress and event.button()==Qt.MouseButton.LeftButton:
             if frame.pinned and frame.floating:return False
             self._press=event.globalPosition().toPoint(); self._origin=frame.geometry(); self._drag_key=key; self._started=False; self._redock=False
             if frame.floating:frame.raise_()
         elif event.type()==QEvent.Type.MouseMove and self._press is not None and self._drag_key==key:
+            if not event.buttons() & Qt.MouseButton.LeftButton:
+                self._cancel_drag()
+                return False
             point=event.globalPosition().toPoint(); delta=point-self._press
             if not self._started and delta.manhattanLength()<QApplication.startDragDistance():return False
             if not self._started:
@@ -352,6 +364,6 @@ class MapDockHost(QWidget):
                 if getattr(self,'_redock',False):self.dock_panel(key)
                 elif frame.floating and not frame.collapsed:frame.expanded_geometry=QRect(frame.geometry())
                 self._emit()
-            self._press=None; self._drag_key=None; self.preview.hide()
+            self._cancel_drag()
             if moved:return True
         return super().eventFilter(watched,event)

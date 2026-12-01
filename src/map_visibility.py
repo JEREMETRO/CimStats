@@ -36,6 +36,17 @@ def visible_route_stop_ids(route, direction='whole'):
                      if usable_paths(route.leg_paths[i]) for sid in route.stop_ids[i:i+2])
 
 
+def non_passenger_stop_ids(stops, routes=()):
+    return ({stop.id for stop in stops if stop.can_stop is False}
+            | {route.depot_id for route in routes if route.depot_id is not None})
+
+
+def passenger_station_numbers(route, excluded):
+    """Map native operational slots to passenger-facing station numbers."""
+    slots = (slot for slot, stop in enumerate(route.stop_ids, 1) if stop not in excluded)
+    return {slot: number for number, slot in enumerate(slots, 1)}
+
+
 def route_stop_symbols(route, stops):
     """Display anchors on explicit operating-leg endpoints, never change data.
 
@@ -48,7 +59,8 @@ def route_stop_symbols(route, stops):
         'missing_stop_position', 'missing_leg', 'invalid_curve', 'empty_road',
         'path_leg_count_mismatch'))
     if incomplete or len(route.stop_ids) != len(route.leg_paths)+1:
-        return tuple((-1,sid,stops[sid].position) for sid in route.stop_ids if sid in stops)
+        return tuple((-1,sid,stops[sid].position) for sid in route.stop_ids
+                     if sid in stops and stops[sid].can_stop is not False)
     records=[]
     for i,paths in enumerate(route.leg_paths):
         if not usable_paths(paths):
@@ -56,7 +68,7 @@ def route_stop_symbols(route, stops):
         usable=tuple(path for path in paths if len(path)>1)
         for sid,position in zip(route.stop_ids[i:i+2],(usable[0][0],usable[-1][-1])):
             stop=stops.get(sid)
-            if stop is None:
+            if stop is None or stop.can_stop is False:
                 continue
             # Reject distant or vertically unrelated endpoints; no global snap.
             if math.dist(stop.position,position)>12 or abs(stop.position[1]-position[1])>.5:

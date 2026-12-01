@@ -65,7 +65,6 @@ a = Analysis(
     datas=[
         *project_datas,
         (str(probe_path), "data"),
-        (str(root / "data" / "UnityEngine.dll"), "data"),
         *runtime_datas,
         *fluent_datas,
     ],

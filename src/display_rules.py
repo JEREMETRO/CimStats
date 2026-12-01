@@ -2,6 +2,8 @@
 import re
 from decimal import Decimal, ROUND_DOWN, localcontext
 
+from line_schedule import TICKS_PER_SECOND
+
 MAP_LENGTH_MULTIPLIER = 2.0
 
 
@@ -35,6 +37,16 @@ def format_number(value, places=2, *, grouped=True, fixed=False):
     if not fixed and '.' in text:
         text = text.rstrip('0').rstrip('.')
     return text
+
+
+def format_trip_duration(ticks):
+    if type(ticks) is not int or ticks < 0:
+        return '—'
+    minute_ticks = 60 * TICKS_PER_SECOND
+    hours, minutes = divmod((ticks + minute_ticks - 1) // minute_ticks, 60)
+    if not hours:
+        return f'{minutes}分'
+    return f'{hours}小时{minutes}分' if minutes else f'{hours}小时'
 
 
 def workbook_number(value, places=2):
@@ -104,6 +116,24 @@ def format_line_name(number_value, raw_name):
     if len(name) < 3:
         return f"{number_text}路{name}"
     return f"{number_text}路·{name}"
+
+
+def compact_stop_name(value):
+    """Shorten the game's numbered default stop templates for display."""
+    if not value:
+        return value
+    name = str(value).strip()
+    numbered = re.fullmatch(
+        r'((?:公交(?:站)?\s*[/／]\s*)?无轨电车|公交|水上巴士|有轨电车|地铁|单轨(?:列车)?)'
+        r'\s*(?:车站|站)\s*(\d+)', name)
+    if not numbered:
+        return name
+    mode, number = numbered.groups()
+    if mode.endswith('无轨电车'):
+        mode = '公交'
+    elif mode == '单轨列车':
+        mode = '单轨'
+    return f'{mode}站{number}'
 
 
 def store_text_literally(workbook):

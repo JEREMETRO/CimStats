@@ -17,14 +17,14 @@ def test_all_route_lists_are_one_line_with_mode_color_and_stable_selection(qt_ap
     from map_preset_panels import PlanningPanel,SingleLinePanel
     p=MapPanelSet();p.set_options({'modes':[{'id':'bus','name':'公交'}],
         'lines':[{'id':12,'name':'12 中央线','mode':'bus','passengers':1234,'color':'#0067C0'}]})
-    assert p.line_list.item(0).text()=='公交12 中央线'
+    assert p.line_list.item(0).text()=='12 中央线'
     assert not p.line_list.item(0).icon().isNull()
     p.manual_none.click();p.filter_apply_buttons['manual_line_ids'].click();assert p.state()['manual_line_ids']==set()
     single=SingleLinePanel();single.set_routes(catalog())
-    assert single.route_list.item(0).text()=='公交12 中央线'
+    assert single.route_list.item(0).text()=='12 中央线'
     assert not single.route_list.item(0).icon().isNull()
     plan=PlanningPanel();plan.set_routes(catalog(),{12})
-    assert plan.line_list.item(1).text()=='有轨电车23 环线'
+    assert plan.line_list.item(1).text()=='23 环线'
     assert plan.line_list.item(0).checkState()==Qt.CheckState.Checked
     plan.line_list.item(1).setCheckState(Qt.CheckState.Checked)
     assert plan.state()['selected_ids']=={12,23}
@@ -201,7 +201,7 @@ def test_shared_catalog_label_does_not_gain_company_id_or_duplicate_mode(qt_appl
 def test_current_route_heading_uses_complete_catalog_display_label(qt_application):
     from map_preset_panels import SingleLinePanel
     p=SingleLinePanel();p.set_routes(catalog());p.set_route(catalog()[0],None,1,0)
-    assert p.route_title.text()=='公交12 中央线'
+    assert p.route_title.text()=='12 中央线'
 
 
 def test_disabled_known_route_keeps_shared_label_and_exposes_reason_accessibly(qt_application):

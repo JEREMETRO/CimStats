@@ -45,7 +45,7 @@ def test_single_search_is_full_catalog_and_unavailable_path_cannot_select(qt_app
     p = SingleLinePanel(); spy = QSignalSpy(p.routeSelected)
     p.set_routes(routes()); p.set_state({'selected_route_id': 12})
     assert spy.count() == 0
-    assert p.route_list.item(0).text()=='公交12 中央线'
+    assert p.route_list.item(0).text()=='12 中央线'
     p.search.setText('23'); assert p.route_list.count() == 1
     p.route_list.setCurrentRow(0); p.route_list.itemActivated.emit(p.route_list.item(0))
     assert spy.at(0)[0] == 23

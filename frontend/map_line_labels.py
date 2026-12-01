@@ -1,35 +1,28 @@
-"""Visible map line names resolved against the complete save's catalog."""
+"""Resolve every map label from the complete line-query catalog."""
+from collections import defaultdict
 from collections.abc import Mapping
-from display_rules import display_mode, format_line_name
-from report_model import display_company
+
+from line_names import line_name_map, route_name_row
+from map_service_time import optional_integer
 
 
-def _field(record, name, default=None):
-    return record.get(name, default) if isinstance(record, Mapping) else getattr(record, name, default)
-
-
-def resolve_line_labels(routes, *, company_names=None):
-    """Return stable-ID labels; callers retain this full-save mapping when filtering.
-
-    Prefix the company only for equal mode/name combinations across owners.
-    Existing mode-qualified names keep one mode prefix. IDs are never visible.
-    """
-    normalized = []
-    owners = {}
+def resolve_line_labels(routes, *, lines=()):
+    lines = tuple(lines)
+    rows = defaultdict(list)
+    for line in lines:
+        identity = optional_integer(line.get('对象ID', line.get('原始字段', {}).get('对象ID')))
+        if identity is not None:
+            rows[identity].append(line)
+    adapted = {}
     for route in routes or ():
-        identity = _field(route, 'id')
-        if identity is None:
-            continue
-        mode = display_mode(_field(route, 'mode', ''))
-        name = str(_field(route, 'name', '') or '').strip()
-        number = _field(route, 'number')
-        if number is not None:
-            name = format_line_name(number, name)
-        base = name if mode and name.startswith(mode) else mode + name
-        owner = _field(route, 'company_id')
-        company = display_company((company_names or {}).get(str(owner), _field(route, 'company_name', '') or ''))
-        owner = ('id', str(owner)) if owner is not None else ('name', company)
-        owners.setdefault(base, set()).add(owner)
-        normalized.append((identity, base, company))
-    return {identity: company + base if len(owners[base]) > 1 else base
-            for identity, base, company in normalized}
+        identity = route.get('id') if isinstance(route, Mapping) else route.id
+        if identity is not None:
+            matches = rows.get(identity, ())
+            adapted[identity] = matches[0] if len(matches) == 1 else route_name_row(route)
+    catalog = lines + tuple(row for identity, row in adapted.items() if len(rows.get(identity, ())) != 1) if lines else None
+    return line_name_map(adapted, all_lines=catalog)
+
+
+def geometry_line_labels(geometry, *, lines=()):
+    snapshot = getattr(geometry, 'snapshot', geometry)
+    return resolve_line_labels(getattr(snapshot, 'routes', ()), lines=lines)

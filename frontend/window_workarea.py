@@ -66,6 +66,7 @@ class WindowWorkArea(QObject):
         self._screen=None
         self._handle=None
         self._applying=False
+        self._desktop_dirty=False
         self._timer=QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.fit)
@@ -84,12 +85,17 @@ class WindowWorkArea(QObject):
         if screen is not self._screen:
             if self._screen is not None:
                 for name in ('availableGeometryChanged','geometryChanged','logicalDotsPerInchChanged'):
-                    try:getattr(self._screen,name).disconnect(self.schedule)
+                    try:getattr(self._screen,name).disconnect(self._desktop_changed)
                     except RuntimeError:pass
+            self._desktop_dirty=self._screen is not None
             self._screen=screen
             if screen is not None:
                 for name in ('availableGeometryChanged','geometryChanged','logicalDotsPerInchChanged'):
-                    getattr(screen,name).connect(self.schedule)
+                    getattr(screen,name).connect(self._desktop_changed)
+            self.schedule()
+
+    def _desktop_changed(self,*_):
+        self._desktop_dirty=True
         self.schedule()
 
     def schedule(self,*_):
@@ -109,6 +115,7 @@ class WindowWorkArea(QObject):
                 self.window.setMinimumSize(minimum)
             if not self.window.isMaximized() and not self.window.isFullScreen():
                 fit_window_to_workarea(self.window,area=area)
+                self._desktop_dirty=False
         finally:
             self._applying=False
 
@@ -116,8 +123,9 @@ class WindowWorkArea(QObject):
         if watched is self.window:
             if event.type()==QEvent.Type.Show:
                 self._bind_screen()
-            elif event.type() in (QEvent.Type.WindowStateChange,QEvent.Type.DevicePixelRatioChange):
-                self.schedule()
-            elif event.type()==QEvent.Type.Resize and not self._applying:
+                if not event.spontaneous():self.schedule()
+            elif event.type()==QEvent.Type.DevicePixelRatioChange:
+                self._desktop_changed()
+            elif event.type()==QEvent.Type.WindowStateChange and self._desktop_dirty:
                 self.schedule()
         return False

@@ -9,7 +9,7 @@ import re
 
 from PySide6.QtCore import QEvent, QPoint, Qt, Signal
 from PySide6.QtGui import QColor,QPixmap,QIcon,QFontMetricsF
-from PySide6.QtWidgets import QApplication, QAbstractItemView, QFrame, QHBoxLayout, QListWidgetItem, QSizePolicy, QStyle, QStyleOptionViewItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QAbstractItemView, QFrame, QHBoxLayout, QListWidgetItem, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CheckBox, ComboBox, LineEdit, PushButton, TransparentPushButton
 
 from line_schedule import TICKS_PER_SECOND
@@ -20,6 +20,7 @@ from display_rules import display_mode
 from semantic_colors import color_for
 from map_line_labels import resolve_line_labels
 from map_service_time import wrap_operating_time
+from map_trip_planning import TripPlanningView
 from line_search import line_matches_search
 from stats_controls import StatisticsScrollArea
 from stats_typography import ui_font
@@ -129,7 +130,6 @@ class _RouteList(QWidget):
     def __init__(self, checked=True, parent=None, *, persistent=False):
         super().__init__(parent)
         self._checked = checked;self._persistent=persistent;self._routes = []; self._selected = set(); self._duplicate_companies = set()
-        self._indicator_mouse_action = False
         self._sort_by = 'name'; self._sort_desc = False
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(6)
         self.search = _style_control(LineEdit()); self.search.setPlaceholderText('搜索线路'); self.search.setClearButtonEnabled(True)
@@ -155,11 +155,12 @@ class _RouteList(QWidget):
         self.search.returnPressed.connect(self._submit)
         self.search.installEventFilter(self)
         if checked:
+            self.line_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
             self.line_list.installEventFilter(self)
-            self.line_list.viewport().installEventFilter(self)
-        self.line_list.itemChanged.connect(self._item_changed)
-        self.line_list.itemClicked.connect(self._activate)
-        self.line_list.itemActivated.connect(self._activate)
+            self.line_list.itemChanged.connect(self._item_changed)
+        else:
+            self.line_list.itemClicked.connect(self._activate)
+            self.line_list.itemActivated.connect(self._activate)
         if not checked and not persistent:self.line_list.hide()
 
     def _searched(self,*_):
@@ -167,22 +168,12 @@ class _RouteList(QWidget):
         if not self._checked:self.line_list.show()
 
     def eventFilter(self,watched,event):
-        if self._checked:
-            if watched is self.line_list.viewport() and event.type() in (
-                    QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
-                    QEvent.Type.MouseButtonDblClick):
-                self._indicator_mouse_action = False
-                point = event.position().toPoint()
-                item = self.line_list.itemAt(point)
-                if event.button() == Qt.MouseButton.LeftButton and item is not None:
-                    option = QStyleOptionViewItem(); option.initFrom(self.line_list)
-                    self.line_list.itemDelegate().initStyleOption(option, self.line_list.indexFromItem(item))
-                    option.rect = self.line_list.visualItemRect(item)
-                    indicator = self.line_list.style().subElementRect(
-                        QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, self.line_list)
-                    self._indicator_mouse_action = indicator.contains(point)
-            elif watched in (self.search, self.line_list) and event.type() == QEvent.Type.KeyPress:
-                self._indicator_mouse_action = False
+        if (self._checked and watched is self.line_list and event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)):
+            item = self.line_list.currentItem()
+            if item is not None:
+                self._activate(item)
+                return True
         if watched is self.search and not self._checked and event.type()==QEvent.Type.FocusIn:
             if event.reason() in (Qt.FocusReason.MouseFocusReason,Qt.FocusReason.TabFocusReason,Qt.FocusReason.BacktabFocusReason):
                 self.line_list.show()
@@ -208,7 +199,7 @@ class _RouteList(QWidget):
     def set_selection(self, selected):
         if set(selected) == self._selected:
             current=self.line_list.currentItem()
-            if not self._persistent or current is None or current.data(Qt.ItemDataRole.UserRole) in selected:return
+            if self._checked or not self._persistent or current is None or current.data(Qt.ItemDataRole.UserRole) in selected:return
         self._selected = set(selected)
         blocked = self.line_list.blockSignals(True)
         try:
@@ -277,7 +268,8 @@ class _RouteList(QWidget):
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Checked if route['id'] in self._selected else Qt.CheckState.Unchecked)
             elif not route['selectable']:
-                item.setFlags(item.flags() & ~(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable))
+                item.setFlags(item.flags() & ~(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                                              | Qt.ItemFlag.ItemIsUserCheckable))
             self.line_list.addItem(item)
             if not self._checked and route['id'] in self._selected:
                 self.line_list.setCurrentItem(item)
@@ -311,13 +303,9 @@ class _RouteList(QWidget):
         if not item.flags()&Qt.ItemFlag.ItemIsEnabled:return
         identity=item.data(Qt.ItemDataRole.UserRole)
         if self._checked:
-            # Qt already toggles the indicator; only a row/label activation
-            # should add a selection after itemChanged has handled that toggle.
-            if self._indicator_mouse_action:
-                self._indicator_mouse_action = False
-                return
+            # The search box and explicit keyboard activation can choose a result.
             if identity not in self._selected:
-                selected=self._selected|{identity};self.set_selection(selected);self.changed.emit(set(selected))
+                item.setCheckState(Qt.CheckState.Checked)
         else:
             self.collapse_results();self.activated.emit(identity)
 
@@ -599,6 +587,7 @@ class SingleLinePanel(_PresetPanel):
 class BuildingLineMenu(QFrame):
     """Fluent child overlay confined to the map surface; no separate window."""
     selectionChanged = Signal(object)
+    planningAction = Signal(str, object)
 
     def __init__(self, host):
         super().__init__(host)
@@ -608,6 +597,16 @@ class BuildingLineMenu(QFrame):
         header = QHBoxLayout(); self.title_label = _label(header, '', True)
         self.close_button = _style_control(TransparentPushButton('关闭')); self.close_button.setFixedWidth(54)
         self.close_button.setAccessibleName('关闭建筑服务线路'); header.addWidget(self.close_button); root.addLayout(header)
+        self._planning_controls = QWidget()
+        actions = QHBoxLayout(self._planning_controls)
+        actions.setContentsMargins(0, 0, 0, 0); actions.setSpacing(6)
+        self.planning_actions = {}
+        for key, title in (('origin', '设为起点'), ('destination', '设为终点'), ('od', '查看OD')):
+            button = _style_control(PushButton(title))
+            button.clicked.connect(lambda checked=False, action=key: self._plan(action))
+            self.planning_actions[key] = button
+            actions.addWidget(button, 1)
+        root.addWidget(self._planning_controls)
         self.status_label = _label(root, '')
         self._catalog_view = _RouteList(); root.addWidget(self._catalog_view)
         self.search = self._catalog_view.search; self.line_list = self._catalog_view.line_list
@@ -624,8 +623,15 @@ class BuildingLineMenu(QFrame):
         QApplication.instance().removeEventFilter(self)
         super().hideEvent(event)
 
-    def present(self, building, routes, selected, global_pos, known, duplicate_companies):
-        self.title_label.setText(str(_field(building, 'name', '') or '建筑服务线路'))
+    def _plan(self, action):
+        self.hide()
+        self.planningAction.emit(action, self._building)
+
+    def present(self, building, routes, selected, global_pos, known, duplicate_companies, planning_available,
+                building_name=None):
+        self._building = building
+        self._planning_controls.setVisible(planning_available)
+        self.title_label.setText(str(building_name or _field(building, 'name', '') or '建筑服务线路'))
         self.search.clear(); self._catalog_view.set_routes(routes, selected, duplicate_companies)
         association=_field(building,'service_lines')
         self.source_complete=bool(known and _field(association,'complete') is True and not self.source_unresolved_refs)
@@ -640,7 +646,8 @@ class BuildingLineMenu(QFrame):
         host = self.parentWidget(); margin = 8
         width = min(360, max(1, host.width() - 2 * margin))
         self.setFixedWidth(width)
-        self.line_list.setProperty('heightCap', min(260, max(32, host.height() - 200)))
+        action_height = 0 if self._planning_controls.isHidden() else self._planning_controls.sizeHint().height() + 8
+        self.line_list.setProperty('heightCap', min(260, max(32, host.height() - 200 - action_height)))
         self.line_list.wrap_items()
         height = min(self.sizeHint().height(), max(1, host.height() - 2 * margin))
         x = min(max(margin, self._anchor.x()), max(margin, host.width() - width - margin))
@@ -652,7 +659,7 @@ class BuildingLineMenu(QFrame):
             if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
                 if watched is self or isinstance(watched, QWidget) and self.isAncestorOf(watched):
                     self.hide(); return True
-            if event.type() == QEvent.Type.MouseButtonPress and isinstance(watched, QWidget):
+            if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.TouchBegin) and isinstance(watched, QWidget):
                 if watched.window() is self.window() and watched is not self and not self.isAncestorOf(watched):
                     self.hide()
             if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
@@ -670,6 +677,7 @@ class PlanningPanel(_PresetPanel):
     buildingViewChanged = Signal(str)
     buildingEmphasisChanged = Signal(bool)
     buildingClassesChanged = Signal(object)
+    planningAction = Signal(str, object)
 
     def __init__(self, parent=None):
         super().__init__(parent); self.setAccessibleName('建筑视图与线路比选')
@@ -692,7 +700,18 @@ class PlanningPanel(_PresetPanel):
         self.search = self._catalog_view.search; self.line_list = self._catalog_view.line_list
         self.select_all = self._catalog_view.select_all; self.clear_selection = self._catalog_view.clear_selection
         self._catalog_view.changed.connect(self._selection_changed)
+        self._line_tools = (section.parentWidget(), lines.parentWidget())
+        self.trip_planning = TripPlanningView(self.widget())
+        self.body_layout.addWidget(self.trip_planning, 1)
         self._refresh()
+
+    def show_trip_planning(self, active):
+        for tool in self._line_tools:
+            tool.setVisible(not active)
+        self.trip_planning.setVisible(active)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff if active else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        if active:
+            self.verticalScrollBar().setValue(0)
 
     def state(self):
         state = deepcopy(self._state); state['selected_line_ids'] = set(state['selected_ids'])
@@ -724,7 +743,8 @@ class PlanningPanel(_PresetPanel):
             self.building_menu.hide(); self.building_menu.setParent(host)
         self._popup_host = host
 
-    def open_building_menu(self, building, candidate_routes, selected_ids, global_pos, *, source_known=None, unresolved_refs=()):
+    def open_building_menu(self, building, candidate_routes, selected_ids, global_pos, *, source_known=None,
+                           unresolved_refs=(), planning_available=False, building_name=None):
         association = _field(building, 'service_lines')
         if source_known is None:
             source_known = _field(association, 'known', candidate_routes is not None)
@@ -737,9 +757,11 @@ class PlanningPanel(_PresetPanel):
         host = self._popup_host or self.window()
         if self.building_menu is None:
             self.building_menu = BuildingLineMenu(host); self.building_menu.selectionChanged.connect(self._selection_changed)
+            self.building_menu.planningAction.connect(self.planningAction)
         self.building_menu.source_unresolved_refs=tuple(dict.fromkeys(unresolved_refs))
         self._refresh()
-        self.building_menu.present(building, candidates, self._state['selected_ids'], global_pos, bool(source_known), _duplicate_companies(self._routes + candidates))
+        self.building_menu.present(building, candidates, self._state['selected_ids'], global_pos, bool(source_known),
+                                  _duplicate_companies(self._routes + candidates), planning_available, building_name)
 
     def _selection_changed(self, selected):
         if selected != self._state['selected_ids']:

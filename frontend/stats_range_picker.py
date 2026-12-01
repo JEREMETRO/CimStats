@@ -5,8 +5,9 @@ from datetime import datetime, timedelta
 
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from window_chrome import FluentDialog
-from qfluentwidgets import CalendarPicker, CheckBox, DateTimeEdit, PrimaryPushButton, PushButton
+from qfluentwidgets import CheckBox, DateTimeEdit, PrimaryPushButton, PushButton
 from stats_motion import attach_surface_reveal
+from virtual_calendar_picker import VirtualCalendarPicker
 
 from stats_tokens import (BORDER, CARD_BG, CONTROL_GAP, ERROR_COLOR,
                           FONT_FAMILY, TEXT_PRIMARY, TEXT_SECONDARY)
@@ -50,7 +51,7 @@ class RangePicker(FluentDialog):
             column_layout.setContentsMargins(0, 0, 0, 0)
             column_layout.setSpacing(4)
             column_layout.addWidget(QLabel(title_text, column))
-            calendar = CalendarPicker(column)
+            calendar = VirtualCalendarPicker(column)
             calendar.setDate(edit.date())
             calendar.setMinimumHeight(36)
             calendar.setDateFormat('yyyy-MM-dd')

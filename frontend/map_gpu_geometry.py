@@ -539,6 +539,64 @@ def _buildings(builder, prepared):
                 builder.triangles(_stroke(points, edge, round_caps=False, cancelled=builder.cancelled), bounds)
 
 
+def recolour_building_base(scene, prepared, buildings, old_colours, new_colours, cancelled=None):
+    """Reuse exact geometry only when old building materials map unambiguously."""
+    from map_vector import _box,recolour_building_batches
+
+    rgba = {}
+    colors = {}
+    ambiguous = set()
+    members = []
+    styles = {}
+    palette = {}
+    for building in buildings:
+        _check(cancelled)
+        if len(building.polygon) < 3:
+            continue
+        identity = building.id
+        old = old_colours.get(identity, old_colours.get(str(identity), '#DCE3E8'))
+        new = new_colours.get(identity, new_colours.get(str(identity), '#DCE3E8'))
+        for colour in (old,new):
+            if colour not in rgba:
+                rgba[colour] = tuple(np.asarray(_rgba(colour),dtype=np.float32))
+        before,after=rgba[old],rgba[new]
+        if colors.setdefault(before,after)!=after:ambiguous.add(before)
+        members.append((building.polygon,old,new,before,after))
+
+    # Most source colours have exactly one destination colour. The original
+    # per-area identity is needed only where that simpler mapping conflicts,
+    # or when a full software template needs its original member batch keys.
+    for polygon,old,new,before,after in members:
+        if before not in ambiguous and not prepared.buildings:continue
+        _check(cancelled)
+        left,top,right,bottom=_box(polygon)
+        area=np.float32((right-left)*(bottom-top))
+        if area<=0:continue
+        token=before,area
+        if palette.setdefault(token,after)!=after:
+            return None, None
+        styles[old,area] = new
+
+    updates = []
+    for index in np.flatnonzero(scene.materials[:,28] == 6):
+        _check(cancelled)
+        row = scene.materials[index]
+        original = tuple(row[8:12])
+        color=palette.get((original,row[33])) if original in ambiguous else colors.get(original)
+        if color is None or any(tuple(row[start:start+4]) != original for start in (12,16,20)):
+            return None, None
+        if color != original:
+            updates.append((index,color))
+    if updates:
+        materials = scene.materials.copy()
+        for index,color in updates:
+            materials[index,8:24] = color*4
+        materials.setflags(write=False)
+        scene = replace(scene,materials=materials)
+
+    return scene,recolour_building_batches(prepared,styles,cancelled)
+
+
 def _roads(builder, prepared):
     builder.owner_tile, builder.connection_member = None, None
     roads = defaultdict(list)
@@ -725,7 +783,14 @@ def compile_gpu_scene(surface, prepared, cancelled=None):
     return builder.finish()
 
 
-def compile_gpu_layers(surface, prepared, cancelled=None, base=None):
+def compile_gpu_route_layer(surface, prepared, cancelled=None):
+    """Route buffers depend on route paths and styles, not the base or hit indexes."""
+    builder = _Builder(cancelled)
+    _routes(builder, surface, prepared)
+    return builder.finish()
+
+
+def compile_gpu_layers(surface, prepared, cancelled=None, base=None, routes=None):
     """Retain a supplied base verbatim while independently compiling routes."""
     _check(cancelled)
     if base is None:
@@ -733,6 +798,5 @@ def compile_gpu_layers(surface, prepared, cancelled=None, base=None):
         _buildings(builder, prepared)
         _roads(builder, prepared)
         base = builder.finish()
-    routes = _Builder(cancelled)
-    _routes(routes, surface, prepared)
-    return GpuLayers(base, routes.finish())
+    if routes is None:routes=compile_gpu_route_layer(surface,prepared,cancelled)
+    return GpuLayers(base,routes)

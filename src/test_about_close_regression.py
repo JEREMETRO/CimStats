@@ -1,7 +1,7 @@
 """A stopped fade must never strand an About dismissal or a reopened surface."""
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QDialog, QGraphicsOpacityEffect, QWidget
+from PySide6.QtWidgets import QDialog, QGraphicsOpacityEffect, QLabel, QTextEdit, QWidget
 import pytest
 
 from about_dialog import AboutDialog
@@ -65,3 +65,11 @@ def test_reduced_motion_close_remains_immediate(about, monkeypatch):
     QTest.mouseClick(about.yesButton, Qt.MouseButton.LeftButton)
     assert not about.isVisible()
     assert finished.count() == 1
+
+
+def test_about_uses_only_the_approved_modifier_attribution(about):
+    labels = [label.text() for label in about.content.findChildren(QLabel) if label.isVisible()]
+    assert labels == [about.metadata.name, f'版本 {about.metadata.version}', f'作者 {about.metadata.author}',
+                      '采用CIM2 Modifier v0.2.9 算路接口', '开源协议', about.metadata.license_name]
+    assert about.content.findChild(QTextEdit) is None
+    assert about.license_button.isVisible() and about.notices_button.isVisible()

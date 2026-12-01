@@ -9,7 +9,7 @@ import math
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal, Slot, QTimer, QObject, QRunnable, QThreadPool
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal, Slot, QTimer, QObject, QRunnable, QThreadPool
 from PySide6.QtGui import QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import QWidget, QApplication
 from shiboken6 import isValid
@@ -21,7 +21,7 @@ from stats_typography import ui_font
 from map_model import MapSnapshot, road_display_level
 from map_visibility import (operating_paths, visible_route_stop_ids,
                             operating_leg_indices, route_stop_symbols)
-from display_rules import format_line_name
+from line_names import line_query_name, route_name_row
 from semantic_colors import MetricLegend, is_non_social_building
 from background_work import CooperativeCancellation
 from map_scene_cache import SceneVariantCache, option_value, retained_resources
@@ -56,10 +56,20 @@ def _gpu_base_key(snapshot,options):
             frozenset(options['building_colors'].items()))
 
 
-def _scene_variant_key(snapshot, options):
-    return (_index_key(snapshot), option_value(options),
+def _scene_variant_key(snapshot, options, base_signature=None):
+    if base_signature is None:
+        base_signature = _gpu_base_key(snapshot, options)
+    presentation = {key: value for key, value in options.items() if key not in _GPU_BASE_OPTIONS}
+    return (_index_key(snapshot), base_signature, option_value(presentation),
             option_value(ROAD_STYLES), MAP_BACKGROUND,
             tokens.CARD_BG, tokens.TEXT_PRIMARY, tokens.TEXT_SECONDARY, tokens.ACCENT)
+
+
+def _base_binding(snapshot, options, signature, root, owner):
+    from map_presentation_scene import base_path,runtime_base_path
+    path=(runtime_base_path(root,snapshot,signature,options) if owner is None
+          else base_path(owner,snapshot,signature,options))
+    return (path if path is not None else signature),path
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,7 +296,7 @@ class _IndexJob(QRunnable):
     def run(self):
         try:
             state = _prepare_indexes(self.snapshot, self.caches, self.previous,
-                                     CooperativeCancellation(self.cancelled.is_set))
+                                     CooperativeCancellation(self.cancelled.is_set,budget=.006,pause=.0001))
         except _IndexCancelled:
             state = None
         except Exception as error:
@@ -368,9 +378,9 @@ class _MapDrawing:
         return road_display_level(road)
 
 
-    @staticmethod
-    def route_label(route):
-        return format_line_name(route.number,route.name)
+    def route_label(self, route):
+        labels = self.options.get('route_labels', {})
+        return labels[route.id] if route.id in labels else line_query_name(route_name_row(route))
 
 
     def _visible(self,name,viewport=None):
@@ -1012,7 +1022,7 @@ class _FrameSurface(_MapDrawing):
             raise InterruptedError()
 
     def _paint(self, painter, overlays=True):
-        if self._vector_prepared is not None:
+        if self._vector_prepared is not None and self._vector_prepared.base_complete:
             from map_vector import paint_vector_map
             return paint_vector_map(painter, self, self._vector_prepared, overlays)
         return super()._paint(painter, overlays)
@@ -1113,7 +1123,7 @@ class _VectorJob(QRunnable):
         from map_vector import VectorMapCancelled, build_vector_map
         try:
             prepared = build_vector_map(
-                self.surface, CooperativeCancellation(self.cancelled.is_set))
+                self.surface, CooperativeCancellation(self.cancelled.is_set,budget=.006,pause=0))
             self._emit('completed', self.key,
                        None if self.cancelled.is_set() else prepared, self.surface)
         except (InterruptedError, VectorMapCancelled):
@@ -1122,24 +1132,77 @@ class _VectorJob(QRunnable):
             self._emit('failed', self.key, str(error))
 
 
+class _RouteLayerJob(_VectorJob):
+    """Prepare exact route buffers while immutable cached base data is read."""
+    def run(self):
+        from map_gpu_geometry import compile_gpu_route_layer
+        from map_vector import gpu_vector_template
+        cancelled=CooperativeCancellation(self.cancelled.is_set,budget=.006,pause=0)
+        try:
+            prepared=gpu_vector_template(self.surface.snapshot)
+            result=compile_gpu_route_layer(self.surface,prepared,cancelled)
+            self._emit('completed',self.key,result,self.surface)
+        except InterruptedError:
+            self._emit('completed',self.key,None,self.surface)
+        except Exception as error:
+            self._emit('failed',self.key,str(error))
+
+
 class _GpuJob(_VectorJob):
     """Compile retained buffers off the GUI thread, once per map revision."""
-    def __init__(self,surface,key,prepared,base=None,resource_sizes=None):
+    def __init__(self,surface,key,prepared,base=None,resource_sizes=None,*,pause=None,shutdown=None):
         super().__init__(surface,key)
         self.prepared=prepared
         self.base=base
         self.resource_sizes=resource_sizes
+        self.pause=pause
+        self.shutdown=shutdown
+
+    def _priority_cancelled(self):
+        while self.pause.is_set():
+            if self.cancelled.wait(.005) or self.shutdown.is_set():
+                return True
+        return self.cancelled.is_set() or self.shutdown.is_set()
 
     def run(self):
+        if self.pause is not None and self._priority_cancelled():
+            self._emit('completed',self.key,None,self.surface)
+            return
         from map_gpu_geometry import compile_gpu_layers
         from map_gpu_annotations import AnnotationCache
         try:
-            cancelled=CooperativeCancellation(self.cancelled.is_set,budget=.004,pause=.0001)
-            scene=compile_gpu_layers(self.surface,self.prepared,cancelled,base=self.base)
-            annotations=AnnotationCache(self.surface,self.prepared)
+            check=self._priority_cancelled if self.pause is not None else self.cancelled.is_set
+            cancelled=CooperativeCancellation(check,budget=.004,pause=.0001)
+            base=self.base
+            if base is None:base,_=_recolour_base_candidate(self.surface,cancelled)
+            owner=getattr(self.surface,'_presentation_owner',None)
+            publish_path=None
+            if base is None:
+                from map_presentation_scene import base_path,read_base,runtime_base_path
+                if owner is None:
+                    path=runtime_base_path(getattr(self.surface,'_runtime_scene_cache',None),self.surface.snapshot,
+                                           self.surface._gpu_base_signature,self.surface.options)
+                    publish_path=path
+                else:
+                    path=base_path(owner,self.surface.snapshot,self.surface._gpu_base_signature,self.surface.options)
+                base=read_base(path,cancelled)
+                if base is not None:
+                    if publish_path is not None:
+                        from map_presentation_scene import touch_runtime_base
+                        touch_runtime_base(publish_path)
+                    publish_path=None
+            prepared=self.prepared
+            if base is None and not prepared.base_complete:
+                from map_vector import build_vector_map
+                prepared=build_vector_map(self.surface,cancelled)
+            self.surface._vector_prepared=prepared
+            routes=getattr(self.surface,'_open_gpu_routes',None)
+            if routes is None:scene=compile_gpu_layers(self.surface,prepared,cancelled,base=base)
+            else:scene=compile_gpu_layers(self.surface,prepared,cancelled,base=base,routes=routes)
+            annotations=AnnotationCache(self.surface,prepared)
             if hasattr(self.surface,'_scene_variant_key'):
                 sources=tuple(getattr(self.surface.snapshot,name) for name in _INDEX_LAYERS)
-                variant=(scene,self.prepared,sources)
+                variant=(scene,prepared,sources)
                 try:
                     resources=retained_resources(variant,cancelled,self.resource_sizes)
                 except InterruptedError:
@@ -1153,10 +1216,64 @@ class _GpuJob(_VectorJob):
                     self.surface._scene_resources=resources
             self._emit('completed',self.key,
                        None if self.cancelled.is_set() else (scene,annotations),self.surface)
+            if publish_path is not None and not self.cancelled.is_set():
+                from map_presentation_scene import cache_runtime_base
+                cache_runtime_base(publish_path, scene.base, cancelled)
         except InterruptedError:
             self._emit('completed',self.key,None,self.surface)
         except Exception as error:
+            if self.pause is not None and self.cancelled.is_set():
+                self._emit('completed',self.key,None,self.surface)
+            else:
+                self._emit('failed',self.key,str(error))
+
+
+class _BaseJob(_VectorJob):
+    """Prepare the reusable base of another preset while the save opens."""
+    def __init__(self, surface, key, path, publish, resource_sizes, *, allow_build=True):
+        super().__init__(surface,key)
+        self.path,self.publish,self.resource_sizes=path,publish,resource_sizes
+        self.allow_build=allow_build
+
+    def run(self):
+        from map_gpu_geometry import compile_gpu_layers
+        from map_presentation_scene import cache_runtime_base,read_base,touch_runtime_base
+        from map_vector import VectorMapCancelled,build_vector_map,gpu_vector_template
+        cancelled=CooperativeCancellation(self.cancelled.is_set,budget=.004,pause=.0001)
+        try:
+            base,prepared=_recolour_base_candidate(self.surface,cancelled)
+            if base is None:
+                base=read_base(self.path,cancelled)
+                if base is not None and self.publish:touch_runtime_base(self.path)
+                if base is None and not self.allow_build:
+                    self._emit('completed',self.key,None,None)
+                    return
+            if prepared is None:
+                prepared=(build_vector_map(self.surface,cancelled) if base is None else
+                          gpu_vector_template(self.surface.snapshot))
+            else:prepared=replace(prepared,routes=(),stops=())
+            missing=base is None
+            scene=compile_gpu_layers(self.surface,prepared,cancelled,base=base)
+            snapshot=self.surface.snapshot
+            value=(scene,prepared,(snapshot.roads,snapshot.junctions,snapshot.buildings))
+            resources=retained_resources(value,cancelled,self.resource_sizes)
+            self._emit('completed',self.key,value,resources)
+            if missing and self.publish and not self.cancelled.is_set():
+                cache_runtime_base(self.path,scene.base,cancelled)
+        except (InterruptedError,VectorMapCancelled):
+            self._emit('completed',self.key,None,None)
+        except Exception as error:
             self._emit('failed',self.key,str(error))
+
+
+def _recolour_base_candidate(surface,cancelled):
+    candidate=getattr(surface,'_palette_candidate',None)
+    if candidate is None:return None,None
+    from map_gpu_geometry import GpuScene,recolour_building_base
+    (scene,prepared,_),old_colors=candidate
+    if not isinstance(scene.base,GpuScene):return None,None
+    return recolour_building_base(scene.base,prepared,surface.snapshot.buildings,dict(old_colors),
+                                 surface.options['building_colors'],cancelled)
 
 
 class MapCanvas(_MapDrawing, QWidget):
@@ -1184,6 +1301,8 @@ class MapCanvas(_MapDrawing, QWidget):
         self._index_cache = {}
         self._index_state = None
         self._index_job = None
+        self._static_index_job = None
+        self._static_indexes = None
         self._indexes_ready = True
         self._index_failed_key = None
         self._index_closed = False
@@ -1200,6 +1319,7 @@ class MapCanvas(_MapDrawing, QWidget):
         self._connection_boxes = {}
         self._revision = 0
         self._frame = None
+        self._fallback_paint_frame = None
         self._frame_key = None
         self._frame_view = None
         self._frame_job = None
@@ -1223,16 +1343,36 @@ class MapCanvas(_MapDrawing, QWidget):
         self._gpu_annotations = None
         self._gpu_key = None
         self._gpu_job = None
+        self._typed_gpu = False
+        self._presentation_owner = None
+        self._runtime_scene_cache = None
+        self._typed_gpu_stopping = False
+        self._line_analysis_busy = False
+        self._gpu_pause = threading.Event()
+        self._gpu_pool = None
+        self._gpu_shutdown = threading.Event()
+        shutdown=self._gpu_shutdown
+        self.destroyed.connect(lambda *_:shutdown.set())
         self._gpu_base_signature = None
+        self._base_signature = None
+        self._base_binding_cache = None
         self._gpu_base_sources = ()
         self._scene_variants = SceneVariantCache()
+        self._base_jobs = {}
+        self._deferred_bases = {}
+        self._static_gpu_job = None
+        self._static_gpu_base = None
+        self._active_base_probe = None
+        self._open_routes_job = None
+        self._open_routes = None
+        self._open_base_stamp = None
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
         self._render_timer.timeout.connect(self.update)
         self.options = dict(roads=True, buildings=True, routes=True, direction='whole',
                             stops=True, stop_names=True, line_numbers=True, deadhead=False,
                             road_levels=None, building_classes=None, building_uses=None,
-                            layer_modes=None, route_colors={}, building_colors={},legend_items=(),legend_external=False,
+                            layer_modes=None, route_colors={}, route_labels={}, building_colors={},legend_items=(),legend_external=False,
                             mode_widths={},distinguish_directions=False)
         self.setFont(ui_font(tokens.FONT_SIZE_CAPTION))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1248,17 +1388,29 @@ class MapCanvas(_MapDrawing, QWidget):
 
     def set_snapshot(self, snapshot):
         previous=self.snapshot
+        if (not self._index_closed and self._index_failed_key is None and self._vector_failed_key is None
+                and self._failed_frame_key is None
+                and all(getattr(previous,name) is getattr(snapshot,name) for name in _INDEX_LAYERS)
+                and all(getattr(previous,name)==getattr(snapshot,name) for name in
+                        ('source_hash','asset_signature','bounds','schema_version','diagnostics'))):
+            self.snapshot=snapshot
+            return
         new_source=(snapshot.source_hash,snapshot.asset_signature)!=(previous.source_hash,previous.asset_signature)
+        if new_source or any(getattr(snapshot,name) is not getattr(previous,name)
+                             for name in ('roads','junctions','buildings')):
+            self._base_signature=None
         empty=not any((snapshot.roads,snapshot.buildings,snapshot.routes,snapshot.stops,snapshot.junctions))
         self.snapshot = snapshot
         if (snapshot.source_hash != previous.source_hash or snapshot.asset_signature != previous.asset_signature
                 or snapshot.roads is not previous.roads or snapshot.junctions is not previous.junctions
-                or not any((snapshot.roads,snapshot.buildings,snapshot.routes,snapshot.stops,snapshot.junctions))):
+                or empty):
             self._index_cache.clear()
         self._revision += 1
         self._invalidate_vectors()
         if new_source or empty:
             self._scene_variants.clear()
+            self._active_base_probe=None
+            self._open_base_stamp=None
             self._gpu_scene=self._gpu_annotations=None
             self._gpu_key=self._gpu_base_signature=None
             self._gpu_base_sources=()
@@ -1279,6 +1431,7 @@ class MapCanvas(_MapDrawing, QWidget):
                 self._index_job.cancel()
         self._index_failed_key = None
         self._indexes_ready = False
+        self._adopt_static_indexes()
         state = _prepare_indexes(snapshot, self._index_cache, self._index_state,
                                  cached_only=self._async_render)
         if state is not None:
@@ -1291,6 +1444,158 @@ class MapCanvas(_MapDrawing, QWidget):
             self._fit_pending = not self.isVisible()
         self.update()
 
+    @property
+    def base_preparation_pending(self):
+        return bool(self._base_jobs or self._deferred_bases)
+
+    def cancel_base_preparation(self):
+        for job in self._base_jobs.values():job.cancel()
+        self._base_jobs.clear()
+        self._deferred_bases.clear()
+        self._cancel_open_routes()
+
+    def _cancel_open_routes(self):
+        if self._open_routes_job is not None:self._open_routes_job.cancel()
+        self._open_routes_job=self._open_routes=None
+
+    def prepare_static_gpu_base(self,snapshot,colors):
+        """Read the exact default base while detached source metadata is restored."""
+        if self._index_closed or self._vector_viewport is None or self._vector_gl_failed:return
+        if self._static_gpu_job is not None or self._static_gpu_base is not None:return
+        options=dict(self.options,roads=True,buildings=True,road_levels=None,building_classes=None,
+                     building_uses=None,building_colors=colors)
+        signature=_gpu_base_key(snapshot,options)
+        binding,path=_base_binding(snapshot,options,signature,self._runtime_scene_cache,None)
+        if path is None or not path.is_file():return
+        surface=_FrameSurface(self)
+        surface.snapshot=replace(snapshot,routes=(),stops=())
+        surface.options={key:_copy_frame_option(value) for key,value in options.items()}
+        surface._gpu_base_signature=signature
+        job=_BaseJob(surface,binding,path,True,self._scene_variants.resource_sizes(),allow_build=False)
+        self._static_gpu_job=job
+        job.signals.completed.connect(self._static_gpu_ready)
+        job.signals.failed.connect(self._static_gpu_failed)
+        QThreadPool.globalInstance().start(job)
+
+    def cancel_static_gpu_base(self):
+        if self._static_gpu_job is not None:self._static_gpu_job.cancel()
+        self._static_gpu_job=self._static_gpu_base=None
+
+    def _static_gpu_pending(self,signature):
+        job=self._static_gpu_job
+        return job is not None and job.surface._gpu_base_signature[:-1]==signature[:-1]
+
+    def _adopt_static_gpu_base(self,signature):
+        if self._static_gpu_base is None:return
+        binding,value,resources,original=self._static_gpu_base
+        self._static_gpu_base=None
+        if original[:-1]==signature[:-1]:
+            self._scene_variants.put(('background',binding),value,resources,base_binding=binding,
+                                     mesh_signature=original)
+
+    @Slot(object,object,object)
+    def _static_gpu_ready(self,key,value,resources):
+        job=self._static_gpu_job
+        if job is None or self.sender() is not job.signals:return
+        self._static_gpu_job=None
+        if self._index_closed:return
+        if value is not None:self._static_gpu_base=(key,value,resources,job.surface._gpu_base_signature)
+        if self._active_base_probe is not None:
+            self._adopt_static_gpu_base(self._current_base_key())
+            self.prepare_frame()
+
+    @Slot(object,str)
+    def _static_gpu_failed(self,key,message):
+        self._static_gpu_ready(key,None,None)
+
+    def prepare_open_gpu(self):
+        if not self._async_render or self._vector_viewport is None or self._vector_gl_failed:return
+        if self._gpu_scene is not None or self._gpu_job is not None or self._active_base_probe is not None:return
+        binding=self._current_base_binding()
+        signature=self._current_base_key()
+        self._adopt_static_gpu_base(signature)
+        pending=self._static_gpu_pending(signature)
+        if not pending and self._static_gpu_job is not None:self.cancel_static_gpu_base()
+        if not pending and self._scene_variants.get_mesh(signature) is None and (
+                not isinstance(binding,Path) or not binding.is_file()):
+            self._active_base_probe=binding
+            return
+        if not pending:
+            self.prepare_background_base(self.snapshot,self.options,owner=getattr(self,'_presentation_owner',None),
+                                         cache_only=True,active=True)
+        self._active_base_probe=binding
+        if self._open_routes_job is None and self._open_routes is None and self.options['routes'] and self.snapshot.routes:
+            job=_RouteLayerJob(_FrameSurface(self),self._revision)
+            self._open_routes_job=job
+            job.signals.completed.connect(self._open_routes_ready)
+            job.signals.failed.connect(self._open_routes_failed)
+            QThreadPool.globalInstance().start(job)
+
+    @Slot(object,object,object)
+    def _open_routes_ready(self,key,result,surface):
+        job=self._open_routes_job
+        if job is None or self.sender() is not job.signals:return
+        self._open_routes_job=None
+        if self._index_closed or key!=self._revision:return
+        self._open_routes=result
+        self.prepare_frame()
+
+    @Slot(object,str)
+    def _open_routes_failed(self,key,message):
+        self._open_routes_ready(key,None,None)
+
+    def prepare_background_base(self, snapshot, options, *, owner=None, cache_only=False, defer=True, active=False):
+        if self._index_closed or self._vector_viewport is None or self._vector_gl_failed:return
+        signature=_gpu_base_key(snapshot,options)
+        binding,path=_base_binding(snapshot,options,signature,self._runtime_scene_cache,owner)
+        if not active and binding==self._current_base_binding():return
+        if self._scene_variants.get_base(binding) is not None:
+            return
+        if any(key[0]==binding for key in self._base_jobs):return
+        if active:
+            if self._active_base_probe==binding:return
+            self._active_base_probe=binding
+        candidate=self._scene_variants.get_mesh(signature)
+        if not active and defer and candidate is None and signature[:-1]==self._current_base_key()[:-1]:
+            self._deferred_bases[binding]=(snapshot,options,owner,cache_only)
+            return
+        if candidate is None and cache_only and (path is None or not path.is_file()):return
+        surface=_FrameSurface(self)
+        surface.snapshot=replace(snapshot,routes=(),stops=())
+        surface.options={key:_copy_frame_option(value) for key,value in options.items()}
+        surface._gpu_base_signature=signature
+        surface._palette_candidate=candidate
+        key=binding,object()
+        job=_BaseJob(surface,key,path,path is not None and owner is None,
+                     self._scene_variants.resource_sizes(),allow_build=not (active or cache_only))
+        self._base_jobs[key]=job
+        job.signals.completed.connect(self._background_base_ready)
+        job.signals.failed.connect(self._background_base_failed)
+        QThreadPool.globalInstance().start(job)
+
+    @Slot(object,object,object)
+    def _background_base_ready(self,key,value,resources):
+        job=self._base_jobs.pop(key,None)
+        if job is None or self._index_closed:return
+        if value is not None:
+            self._scene_variants.put(('background',key[0]),value,resources,base_binding=key[0],
+                                     mesh_signature=job.surface._gpu_base_signature)
+            if self._deferred_bases and key[0]==self._current_base_binding():
+                self._prepare_deferred_bases()
+        self.prepare_frame()
+
+    @Slot(object,str)
+    def _background_base_failed(self,key,message):
+        import logging
+        logging.getLogger(__name__).debug('Map background base preparation failed: %s',message)
+        self._background_base_ready(key,None,None)
+
+    def _prepare_deferred_bases(self):
+        requests=tuple(self._deferred_bases.values())
+        self._deferred_bases.clear()
+        for snapshot,options,owner,cache_only in requests:
+            self.prepare_background_base(snapshot,options,owner=owner,cache_only=cache_only,defer=False)
+
     def _publish_indexes(self, state):
         self._index_state = state
         self._index_cache = state.caches
@@ -1300,9 +1605,50 @@ class MapCanvas(_MapDrawing, QWidget):
         self._stop_symbols = state.stop_symbols
         self._indexes_ready = True
 
+    def prepare_static_indexes(self,snapshot):
+        if self._index_closed or self._static_index_job is not None:return
+        static=replace(snapshot,routes=(),stops=())
+        job=_IndexJob(static,{},None)
+        self._static_index_job=job
+        job.signals.completed.connect(self._static_indexes_ready)
+        job.signals.failed.connect(self._static_indexes_failed)
+        QThreadPool.globalInstance().start(job)
+
+    def cancel_static_indexes(self):
+        if self._static_index_job is not None:self._static_index_job.cancel()
+        self._static_index_job=self._static_indexes=None
+
+    def _same_static_map(self,snapshot):
+        return (self.snapshot.source_hash==snapshot.source_hash and self.snapshot.bounds==snapshot.bounds
+                and self.snapshot.asset_signature==snapshot.asset_signature
+                and self.snapshot.roads is snapshot.roads and self.snapshot.junctions is snapshot.junctions)
+
+    def _adopt_static_indexes(self):
+        state=self._static_indexes
+        if state is not None and self._same_static_map(state.snapshot):
+            self._index_cache=state.caches
+            self._index_state=state
+            self._static_indexes=None
+
+    @Slot(object,object)
+    def _static_indexes_ready(self,key,state):
+        job=self._static_index_job
+        if job is None or self.sender() is not job.signals:return
+        self._static_index_job=None
+        if self._index_closed:return
+        self._static_indexes=state
+        self._adopt_static_indexes()
+        if not self._indexes_ready:self._start_index_job()
+
+    @Slot(object,str)
+    def _static_indexes_failed(self,key,message):
+        self._static_indexes_ready(key,None)
+
     def _start_index_job(self):
         if (self._index_closed or self._indexes_ready or self._index_job is not None
                 or self._index_failed_key == _index_key(self.snapshot)):
+            return
+        if self._static_index_job is not None and self._same_static_map(self._static_index_job.snapshot):
             return
         job = _IndexJob(self.snapshot, self._index_cache, self._index_state)
         job.signals.completed.connect(self._indexes_completed)
@@ -1339,6 +1685,9 @@ class MapCanvas(_MapDrawing, QWidget):
 
     def closeEvent(self, event):
         self._index_closed = True
+        self.cancel_static_indexes()
+        self.cancel_static_gpu_base()
+        self.cancel_base_preparation()
         self._notify_export_availability()
         if self._index_job is not None:
             self._index_job.cancel()
@@ -1348,15 +1697,25 @@ class MapCanvas(_MapDrawing, QWidget):
             self._gpu_job.cancel()
         self._cancel_frame_job()
         self._scene_variants.clear()
+        if self._gpu_pool is not None:
+            self._gpu_pool.waitForDone()
         super().closeEvent(event)
 
     def showEvent(self, event):
         self._index_closed = False
         self._start_index_job()
         super().showEvent(event)
+        if self._typed_gpu:
+            self._gpu_pause.clear()
+            self.prepare_frame()
         self._notify_export_availability()
         if self._vector_viewport is not None and not self._vector_gl_failed:
             QTimer.singleShot(250, self._check_vector_context)
+
+    def hideEvent(self,event):
+        if self._typed_gpu and self._line_analysis_busy:
+            self._gpu_pause.set()
+        super().hideEvent(event)
 
     def set_options(self, **options):
         unknown = set(options) - self.options.keys()
@@ -1371,12 +1730,15 @@ class MapCanvas(_MapDrawing, QWidget):
                            for key in ('legend_items','legend_external'))
         # These values are baked into prepared world paths. Route symbols,
         # labels and legends are interpreted at paint time and can retain them.
-        reuse_geometry = (not changed.intersection(_GPU_BASE_OPTIONS)
+        base_changed = bool(changed.intersection(_GPU_BASE_OPTIONS))
+        reuse_geometry = (not base_changed
                           and self._vector_prepared is not None
                           and self._vector_key == self._revision)
         reuse_gpu=(changed <= {'stops','stop_names','line_numbers','legend_items','legend_external'}
                    and self._gpu_scene is not None and self._gpu_key==self._revision)
         self.options.update(options)
+        if base_changed:
+            self._base_signature=None
         self._revision += 1
         self._invalidate_vectors()
         if reuse_geometry:
@@ -1390,6 +1752,8 @@ class MapCanvas(_MapDrawing, QWidget):
 
     def _changed(self,interactive=False):
         self._fit_pending = False
+        if interactive:
+            self._auto_fit_active = False
         self._cancel_stale_frame_job()
         self._notify_export_availability()
         if interactive:
@@ -1401,13 +1765,29 @@ class MapCanvas(_MapDrawing, QWidget):
             self._vector_viewport.update()
         self.update()
 
+    def _fit_area(self):
+        provider = getattr(self,'fit_viewport_provider',None)
+        return provider() if provider is not None else QRectF(40,40,max(1,self.width()-80),max(1,self.height()-80))
+
     def _fit_bounds(self, bounds):
         x,z,xx,zz = bounds
-        self.center = ((x+xx)/2,(z+zz)/2)
-        self.zoom = min(max(1,self.width()-80)/max(1,xx-x),
-                        max(1,self.height()-80)/max(1,zz-z))
+        area = self._fit_area()
+        self.zoom = min(max(1,area.width())/max(1,xx-x),max(1,area.height())/max(1,zz-z))
         self.zoom = max(.0001,min(100.,self.zoom))
+        self.center = ((x+xx)/2-(area.center().x()-self.width()/2)/self.zoom,
+                       (z+zz)/2+(area.center().y()-self.height()/2)/self.zoom)
+        self._last_fit_bounds = tuple(bounds)
+        self._last_fit_view = self.center,self.zoom
+        self._last_fit_area = area.getRect()
+        self._auto_fit_active = True
         self._changed()
+
+    def refit_if_unchanged(self):
+        if (getattr(self,'_auto_fit_active',False)
+                and getattr(self,'_last_fit_view',None) == (self.center,self.zoom)
+                and hasattr(self,'_last_fit_bounds')
+                and self._fit_area().getRect() != getattr(self,'_last_fit_area',None)):
+            self._fit_bounds(self._last_fit_bounds)
 
     def fit_to_map(self):
         self._fit_bounds(self.snapshot.bounds)
@@ -1416,19 +1796,48 @@ class MapCanvas(_MapDrawing, QWidget):
 
 
 
-    def _zoom(self, factor, anchor=None):
-        anchor = anchor or QPointF(self.width()/2,self.height()/2)
+    def _zoom(self, factor, anchor=None, destination=None):
+        if anchor is None:
+            anchor = QPointF(self.width()/2,self.height()/2)
         before = self.screen_to_world(anchor)
         self.zoom = max(.0001,min(100.,self.zoom*factor))
-        after = self.screen_to_world(anchor)
+        after = self.screen_to_world(anchor if destination is None else destination)
         self.center = (self.center[0]+before[0]-after[0],self.center[1]+before[1]-after[1])
         self._changed(interactive=True)
+
+    def _pan(self, delta, center=None):
+        center = self.center if center is None else center
+        self.center = (center[0]-delta.x()/self.zoom,center[1]+delta.y()/self.zoom)
+        self._changed(interactive=True)
+
+    def touch_navigate(self, before, after, factor):
+        """Publish a single view with the gesture's new scale and centroid."""
+        if factor == 1. and after == before:
+            return
+        self._zoom(factor, self.mapFromGlobal(before), self.mapFromGlobal(after))
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def touch_navigation_end(self):
+        self._drag = None
+        self._render_timer.stop()
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.update()
 
     def zoom_in(self):
         self._zoom(1.35)
 
     def zoom_out(self):
         self._zoom(1/1.35)
+
+    def event(self, event):
+        if (event.type() == QEvent.Type.NativeGesture
+                and event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture):
+            factor = 1. + event.value()
+            if factor > 0.:
+                self._zoom(factor, event.position())
+            event.accept()
+            return True
+        return super().event(event)
 
     def wheelEvent(self,event):
         delta = event.angleDelta().y() or event.pixelDelta().y()
@@ -1449,8 +1858,7 @@ class MapCanvas(_MapDrawing, QWidget):
             delta = event.position()-origin
             if delta.manhattanLength() >= QApplication.startDragDistance():
                 self._drag_moved = True
-            self.center = (center[0]-delta.x()/self.zoom,center[1]+delta.y()/self.zoom)
-            self._changed(interactive=True)
+            self._pan(delta, center)
             event.accept()
 
     def mouseReleaseEvent(self,event):
@@ -1566,6 +1974,8 @@ class MapCanvas(_MapDrawing, QWidget):
         return (self._revision,self.width(),self.height(),self.devicePixelRatioF(),self.font().toString(),self._highlight)
 
     def _invalidate_vectors(self):
+        self._cancel_open_routes()
+        self._fallback_paint_frame = None
         self._vector_failed_key = None
         self._vector_presented_key = None
         self._vector_presented_view = None
@@ -1584,18 +1994,71 @@ class MapCanvas(_MapDrawing, QWidget):
         if job is not None and (job.key!=self._render_key() or job.view!=(*self.center,self.zoom)):
             job.cancel()
 
+    def _current_base_key(self):
+        if self._base_signature is None:
+            self._base_signature = _gpu_base_key(self.snapshot,self.options)
+        return self._base_signature
+
+    def _current_base_binding(self):
+        signature=self._current_base_key()
+        owner=getattr(self,'_presentation_owner',None)
+        root=self._runtime_scene_cache
+        cached=self._base_binding_cache
+        if cached is None or cached[0] is not signature or cached[1] is not owner or cached[2]!=root:
+            binding,_=_base_binding(self.snapshot,self.options,signature,root,owner)
+            self._base_binding_cache=(signature,owner,root,binding)
+        return self._base_binding_cache[3]
+
+    def _retained_gpu_base(self):
+        if self._gpu_scene is not None and self._gpu_base_signature == self._current_base_key():
+            return self._gpu_scene.base
+        cached=self._scene_variants.get_base(self._current_base_binding())
+        return cached[0].base if cached is not None else None
+        return None
+
     def _prepare_vectors(self):
-        if self._vector_key == self._revision and self._vector_prepared is not None:
+        native=self._vector_viewport is not None and not self._vector_gl_failed
+        def reusable(prepared):
+            return prepared is not None and (native or getattr(prepared,'base_complete',True))
+
+        if self._vector_key == self._revision and reusable(self._vector_prepared):
             return True
         if self._index_closed or self._vector_failed_key == self._revision:
             return False
         if self._vector_job is not None:
             return False
+        binding=self._current_base_binding()
+        if any(key[0]==binding for key in self._base_jobs):return False
+        if native and self._static_gpu_pending(self._current_base_key()):return False
         surface = _FrameSurface(self)
-        cached=self._scene_variants.get(_scene_variant_key(self.snapshot,self.options))
-        if cached is not None:
+        signature = surface._gpu_base_signature = self._current_base_key()
+        previous = self._vector_surface
+        if (reusable(self._vector_prepared) and previous is not None
+                and getattr(previous,'_gpu_base_signature',None) == signature):
+            self._vector_key = self._revision
+            self._vector_prepared = replace(self._vector_prepared,
+                                            routes=surface.snapshot.routes, stops=surface.snapshot.stops)
+            surface._vector_prepared = self._vector_prepared
+            self._vector_surface = surface
+            return True
+        cached=self._scene_variants.get(_scene_variant_key(self.snapshot,self.options,signature))
+        if cached is not None and reusable(cached[1]):
             self._vector_key,self._vector_prepared=self._revision,cached[1]
             surface._vector_prepared=cached[1]
+            self._vector_surface=surface
+            return True
+        cached=self._scene_variants.get_base(binding)
+        if cached is not None and reusable(cached[1]):
+            self._vector_key=self._revision
+            self._vector_prepared=replace(cached[1],routes=surface.snapshot.routes,stops=surface.snapshot.stops)
+            surface._vector_prepared=self._vector_prepared
+            self._vector_surface=surface
+            return True
+        if native and ((isinstance(binding,Path) and binding.is_file())
+                       or self._scene_variants.get_mesh(signature) is not None):
+            from map_vector import gpu_vector_template
+            self._vector_key=self._revision
+            self._vector_prepared=surface._vector_prepared=gpu_vector_template(surface.snapshot)
             self._vector_surface=surface
             return True
         surface._vector_prepared = None
@@ -1655,29 +2118,70 @@ class MapCanvas(_MapDrawing, QWidget):
         surface._highlight = self._highlight
         paint_vector_map(painter, surface, self._vector_prepared, overlays)
 
+    def set_presentation_owner(self, owner):
+        self._presentation_owner=owner
+
+    def set_typed_gpu(self,enabled):
+        if self._typed_gpu==enabled:return
+        self.stop_typed_gpu()
+        self._typed_gpu=enabled
+        self._typed_gpu_stopping=False
+        self._line_analysis_busy=False
+        self._gpu_pause.clear()
+
+    def set_line_analysis_busy(self,busy):
+        if not self._typed_gpu or self._typed_gpu_stopping or self._line_analysis_busy==busy:return
+        self._line_analysis_busy=busy
+        if busy and not self.isVisible():
+            self._gpu_pause.set()
+        else:
+            self._gpu_pause.clear()
+            if not busy and not self.isVisible():self.prepare_frame()
+
+    def stop_typed_gpu(self):
+        if not self._typed_gpu:return
+        self._typed_gpu_stopping=True
+        if self._gpu_job is not None and self._gpu_job.pause is not None:
+            self._gpu_job.cancel()
+
     def _prepare_gpu(self):
         if self._gpu_key==self._revision and self._gpu_scene is not None:
             return True
         if self._gpu_job is not None or self._index_closed:
             return False
+        if self._open_routes_job is not None:
+            return False
+        isolated=self._typed_gpu and self._async_render
+        if isolated and (self._typed_gpu_stopping or self._gpu_pause.is_set()):
+            return False
         surface=_FrameSurface(self)
-        signature=_gpu_base_key(surface.snapshot,surface.options)
+        signature=self._current_base_key()
+        surface._presentation_owner=self._presentation_owner
+        surface._runtime_scene_cache=self._runtime_scene_cache
         surface._gpu_base_signature=signature
-        surface._scene_variant_key=_scene_variant_key(surface.snapshot,surface.options)
+        surface._gpu_base_binding=self._current_base_binding()
+        surface._palette_candidate=self._scene_variants.get_mesh(signature)
+        surface._open_gpu_routes=self._open_routes
+        surface._scene_variant_key=_scene_variant_key(surface.snapshot,surface.options,signature)
         cached=self._scene_variants.get(surface._scene_variant_key)
         if cached is not None:
             from map_gpu_annotations import AnnotationCache
             self._gpu_completed(self._revision,
                 (cached[0],AnnotationCache(surface,self._vector_prepared)),surface)
             return True
-        base=(self._gpu_scene.base if self._gpu_scene is not None
-              and self._gpu_base_signature==signature else None)
+        base=self._retained_gpu_base()
         job=_GpuJob(surface,self._revision,self._vector_prepared,base=base,
-                    resource_sizes=self._scene_variants.resource_sizes())
+                    resource_sizes=self._scene_variants.resource_sizes(),
+                    pause=self._gpu_pause if isolated else None,shutdown=self._gpu_shutdown if isolated else None)
         job.signals.completed.connect(self._gpu_completed)
         job.signals.failed.connect(self._gpu_failed)
         self._gpu_job=job
-        if self._async_render:
+        if isolated:
+            if self._gpu_pool is None:
+                self._gpu_pool=QThreadPool(self)
+                self._gpu_pool.setMaxThreadCount(1)
+            self._gpu_pool.start(job)
+        elif self._async_render:
             QThreadPool.globalInstance().start(job)
         else:
             job.run()
@@ -1686,6 +2190,7 @@ class MapCanvas(_MapDrawing, QWidget):
     @Slot(object,object,object)
     def _gpu_completed(self,key,result,surface):
         if self._gpu_job is not None and self._gpu_job.key==key:
+            if self._gpu_job.pause is not None and self._gpu_job.cancelled.is_set():result=None
             self._gpu_job=None
         if self._index_closed:
             return
@@ -1693,10 +2198,14 @@ class MapCanvas(_MapDrawing, QWidget):
             self.prepare_frame()
             return
         self._gpu_scene,self._gpu_annotations=result
+        prepared=getattr(surface,'_vector_prepared',None)
+        if prepared is not None and prepared is not self._vector_prepared:
+            self._vector_key,self._vector_prepared,self._vector_surface=key,prepared,surface
         if hasattr(surface,'_scene_variant'):
             try:
                 self._scene_variants.put(surface._scene_variant_key,surface._scene_variant,
-                                         surface._scene_resources)
+                                         surface._scene_resources,base_binding=getattr(surface,'_gpu_base_binding',None),
+                                         mesh_signature=surface._gpu_base_signature)
             except Exception:
                 # Never let cache bookkeeping fail an already valid frame.
                 self._scene_variants.clear()
@@ -1707,6 +2216,7 @@ class MapCanvas(_MapDrawing, QWidget):
         snapshot=surface.snapshot
         self._gpu_base_sources=(snapshot.roads,snapshot.junctions,snapshot.buildings)
         self._gpu_key=key
+        self._prepare_deferred_bases()
         self.prepare_frame()
         if not self.isVisible() and self.is_prepared():
             self.frame_ready.emit()
@@ -1714,11 +2224,13 @@ class MapCanvas(_MapDrawing, QWidget):
 
     @Slot(object,str)
     def _gpu_failed(self,key,message):
+        cancelled=False
         if self._gpu_job is not None and self._gpu_job.key==key:
+            cancelled=self._gpu_job.pause is not None and self._gpu_job.cancelled.is_set()
             self._gpu_job=None
         if self._index_closed:
             return
-        if key!=self._revision:
+        if cancelled or key!=self._revision:
             self.prepare_frame()
             return
         self._vector_paint_failed(self._render_key(),(*self.center,self.zoom),message)
@@ -1750,6 +2262,8 @@ class MapCanvas(_MapDrawing, QWidget):
         # A missing GL context changes the device, never the map data or the
         # vector scaling rules. The parent can replay the same world paths.
         self._vector_gl_failed = True
+        self.cancel_base_preparation()
+        self.cancel_static_gpu_base()
         self._vector_gl_error = str(message)
         self._vector_presented_key = self._vector_presented_view = None
         if self._vector_viewport is not None:
@@ -1767,10 +2281,15 @@ class MapCanvas(_MapDrawing, QWidget):
 
     def prepare_frame(self):
         """Prewarm hidden map pages using their current layout, without blocking."""
+        if (self._vector_viewport is not None and not self._vector_gl_failed
+                and self._vector_viewport.geometry()!=self.rect()):
+            self._vector_viewport.setGeometry(self.rect())
+            self._vector_presented_key=self._vector_presented_view=None
         self._notify_export_availability()
         self._cancel_stale_frame_job()
         if not self._indexes_ready:
             self._start_index_job()
+            self.prepare_open_gpu()
             return
         if self.width()<=0 or self.height()<=0:
             return
@@ -1800,22 +2319,75 @@ class MapCanvas(_MapDrawing, QWidget):
             else:
                 self._render_frame(key,view)
 
-    def paintEvent(self,event):
+    def prepare_open_frame(self):
+        """Finish the actual native viewport while its page is still covered."""
         self.prepare_frame()
+        if self.can_export():return True
+        viewport=self._vector_viewport
+        if viewport is not None and not self._vector_gl_failed:
+            prepared=self.is_prepared()
+            if not prepared:
+                base=self._retained_gpu_base() if self._gpu_job is not None or self._open_routes_job is not None else None
+                if base is None or not self._indexes_ready or self.width()<=0 or self.height()<=0:return False
+                stamp=(self._revision,id(base),self.center,self.zoom,self.size(),self.devicePixelRatioF())
+                if stamp==self._open_base_stamp:return False
+                self._open_base_stamp=stamp
+            viewport.setGeometry(self.rect())
+            try:image=viewport.grabFramebuffer()
+            except RuntimeError:image=None
+            if prepared and (image is None or image.isNull() or not viewport.isValid()):
+                self._vector_paint_failed(self._render_key(),(*self.center,self.zoom),
+                                          'OpenGL context unavailable')
+                self.prepare_frame()
+        return self.can_export()
+
+    def retry_failed_frame(self):
+        if (self._index_failed_key is None and self._vector_failed_key is None
+                and self._failed_frame_key is None):
+            return
+        self._index_failed_key = self._vector_failed_key = None
+        self._failed_frame_key = self._failed_frame_view = None
+        self.prepare_frame()
+
+    def paintEvent(self,event):
+        key, view = self._render_key(), (*self.center, self.zoom)
+        if self._vector_viewport is not None and not self._vector_gl_failed:
+            current = ((self._vector_presented_key, self._vector_presented_view) == (key, view)
+                       and self._gpu_key == self._revision and self._gpu_scene is not None)
+        elif self._vector_viewport is not None:
+            current = ((self._vector_presented_key, self._vector_presented_view) == (key, view)
+                       and self._fallback_paint_frame is not None and self._fallback_paint_frame[:2] == (key, view))
+        else:
+            current = self._frame is not None and (self._frame_key, self._frame_view) == (key, view)
+        if not current or not self._indexes_ready:
+            self.prepare_frame()
+            key, view = self._render_key(), (*self.center, self.zoom)
         if self._vector_viewport is not None:
             if not self._vector_gl_failed:
                 # The opaque GL child owns the map pixels. Fluent controls and
                 # the independent legend remain siblings in MapSurface.
                 return
-            if self._vector_key == self._revision and self._vector_prepared is not None:
+            if (self._vector_key == self._revision and self._vector_prepared is not None
+                    and getattr(self._vector_prepared,'base_complete',True)):
                 painter = QPainter(self)
-                key, view = self._render_key(), (*self.center, self.zoom)
                 if (self._failed_frame_key,self._failed_frame_view) == (key,view):
                     painter.fillRect(self.rect(),QColor(MAP_BACKGROUND))
                     painter.end()
                     return
                 try:
-                    self._paint_vectors(painter, overlays=True)
+                    cached = self._fallback_paint_frame
+                    if cached is None or cached[:2] != (key, view):
+                        ratio = self.devicePixelRatioF()
+                        frame = QImage(round(self.width()*ratio), round(self.height()*ratio),
+                                       QImage.Format.Format_ARGB32_Premultiplied)
+                        frame.setDevicePixelRatio(ratio)
+                        fallback = QPainter(frame)
+                        try:
+                            self._paint_vectors(fallback, overlays=True)
+                        finally:
+                            fallback.end()
+                        cached = self._fallback_paint_frame = key, view, frame
+                    painter.drawImage(QPointF(), cached[2])
                 except Exception as error:
                     # This is the current synchronous device paint, not a
                     # late hidden preview; its failure invalidates readiness.
@@ -1985,14 +2557,32 @@ class MapCanvas(_MapDrawing, QWidget):
         """Export the current viewport, with the exact same rendering/options."""
         if not self.can_export():
             return False
+        native=None
+        if self._vector_viewport is not None and not self._vector_gl_failed:
+            try:frame=self._vector_viewport.grabFramebuffer()
+            except RuntimeError:frame=None
+            if frame is not None and not frame.isNull() and not self._vector_gl_failed and self.can_export():
+                native=frame
         image = QImage(self.export_size(),QImage.Format.Format_ARGB32_Premultiplied)
         painter = QPainter(image)
-        if self._vector_prepared is not None and self._vector_key == self._revision:
-            _FrameSurface(self)._paint(painter)
-        else:
-            self._paint(painter)
-        if self.options['legend_external']:
-            height=self.legend_strip_height()
-            self.paint_legend_strip(painter,QRectF(0,self.height(),self.width(),height))
-        painter.end()
+        try:
+            if native is not None:
+                painter.drawImage(QRectF(0,0,self.width(),self.height()),native)
+            else:
+                surface=_FrameSurface(self)
+                if surface._vector_prepared is None or not surface._vector_prepared.base_complete:
+                    from map_vector import build_vector_map
+                    surface._vector_prepared=build_vector_map(surface)
+                surface._paint(painter)
+            data_overlay = getattr(self, '_simulation_data_overlay', None)
+            if data_overlay is not None and not data_overlay.isHidden():
+                data_overlay.paint_data(painter, software=native is None)
+            planning_overlay = getattr(self, '_planning_overlay', None)
+            if planning_overlay is not None:
+                planning_overlay.paint_route(painter)
+            if self.options['legend_external']:
+                height=self.legend_strip_height()
+                self.paint_legend_strip(painter,QRectF(0,self.height(),self.width(),height))
+        finally:
+            painter.end()
         return image.save(str(Path(path)))

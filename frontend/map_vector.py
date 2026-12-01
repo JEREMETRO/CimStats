@@ -117,6 +117,13 @@ class PreparedVectorMap:
     connection_tiles: dict
     routes: tuple
     stops: tuple
+    base_complete: bool = True
+
+
+def gpu_vector_template(snapshot):
+    """Only the vector inputs needed alongside an independently cached GPU base."""
+    empty=MappingProxyType({})
+    return PreparedVectorMap((),(),(),empty,empty,empty,snapshot.routes,snapshot.stops,base_complete=False)
 
 
 def _check(cancelled):
@@ -397,6 +404,32 @@ def _batch_buildings(items, cancelled=None):
     batches = tuple(_BuildingBatch(key[1], minimum, maximum, path, box, tuple(members))
                     for key, path, box, minimum, maximum, members, _ in groups)
     return batches, MappingProxyType(_freeze_tiles(batches))
+
+
+def recolour_building_batches(prepared, styles, cancelled=None):
+    batches = []
+    split = False
+    for batch in prepared.buildings:
+        _check(cancelled)
+        colours = [styles.get((batch.colour,np.float32(area))) for area,_ in batch.members]
+        if not colours or None in colours:
+            return None
+        if all(colour == colours[0] for colour in colours):
+            batches.append(batch if colours[0] == batch.colour else replace(batch,colour=colours[0]))
+            continue
+        split = True
+        # The original batch had disjoint footprints. Preserve their order
+        # and reuse the saved paths when the new colours split that batch.
+        for (area,member),colour in zip(batch.members,colours):
+            _check(cancelled)
+            path=QPainterPath(member)
+            path.setFillRule(Qt.FillRule.WindingFill)
+            box=member.boundingRect()
+            bounds=(box.left(),box.top(),box.right(),box.bottom())
+            batches.append(_BuildingBatch(colour,area,area,path,bounds,((area,member),)))
+    batches=tuple(batches)
+    tiles=MappingProxyType(_freeze_tiles(batches)) if split else prepared.building_tiles
+    return replace(prepared,buildings=batches,building_tiles=tiles)
 
 
 def build_vector_map(surface, cancelled=None) -> PreparedVectorMap:

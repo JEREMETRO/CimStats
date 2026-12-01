@@ -27,7 +27,7 @@ from stats_tokens import FONT_FAMILY, FONT_SIZE_BODY, NAV_WIDTH_EXPANDED, PAGE_B
 from window_chrome import FluentMainWindow, FluentFileDialog as QFileDialog
 from startup_surface import (MINIMUM_WINDOW_SIZE, StartupSurface, center_startup_window,
                              initial_window_size)
-from app_paths import jobs_directory
+from app_paths import jobs_directory, map_cache_directory
 from app_metadata import APP_NAME, application_version, icon_svg_path
 from stats_identity import save_fingerprint
 APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else PROJECT
@@ -829,8 +829,10 @@ class MainWindow(FluentMainWindow):
     # ------------------------------------------------------------- pages
     def build_map(self):
         from map_page import MapPage
-        self.map_page = MapPage(self.settings, self.pages, cache_dir=JOBS / 'map-cache')
+        self.map_page = MapPage(self.settings, self.pages, cache_dir=map_cache_directory(JOBS))
         self.map_tabs=self.map_page.preset_pivot
+        from map_open_preparation import MapOpenPreparation
+        self._map_open=MapOpenPreparation(self.map_page)
         self._mount_header_tabs(self.map_page,self.map_tabs)
         self.map_page.failed.connect(lambda message: self._notify('地图读取失败', message, error=True))
         self.map_page.ready.connect(self._refresh_exports)
@@ -1039,7 +1041,7 @@ class MainWindow(FluentMainWindow):
         worker.start()
         # Warm the map cache alongside the statistics parser so navigating to
         # the map can reuse this exact worker or its completed snapshot.
-        self.map_page.start_prefetch(path)
+        self.map_page.start_prefetch(path, managed_root=str(managed))
 
     def worker_finished(self, worker=None):
         # Drop the finished thread before the next import; a Python reference
@@ -1089,6 +1091,8 @@ class MainWindow(FluentMainWindow):
                     pass
             percent = predictor.update(time.monotonic() - self._parse_started, rss, self._parse_stage)
         estimated = percent is not None and percent < 100 and not getattr(predictor, 'actual_progress', False)
+        map_open=getattr(self,'_map_open',None)
+        if map_open is not None:percent=map_open.progress(percent,self._awaiting_dashboards)
         self.loading_overlay.update_progress(self._parse_stage_text, percent, estimated=estimated)
 
     def on_parse_log(self, text):
@@ -1144,6 +1148,7 @@ class MainWindow(FluentMainWindow):
         self._ready_timer.start()
         self.data = data
         self.map_page.set_session(data)
+        self._map_open.begin()
         self.statistics_page.clear_session()
         self.latest_info_controller.set_session(data)
         counts = data.get("counts", {})
@@ -1194,7 +1199,26 @@ class MainWindow(FluentMainWindow):
                        (page.snapshot is not None and page.network_snapshot is not None
                         and not page.query_timer.isActive()
                         and not any(worker.isRunning() for worker in (*page.workers, *page.network_workers)))))
-        if home_ready and stats_ready:
+        map_open=getattr(self,'_map_open',None)
+        try:map_ready=map_open.poll() if map_open is not None else True
+        except RuntimeError as error:
+            # The map owns its failure state and can retry when opened again.
+            if map_open.error is None:
+                self.map_page._render_failed(str(error))
+            map_open.fraction=1.
+            map_ready=True
+        charts_ready = home_ready and stats_ready
+        timed_out = time.monotonic() - self._ready_started > 300
+        if map_open is not None:
+            map_open.charts_ready = charts_ready
+        if charts_ready and not map_ready:
+            if timed_out:
+                self.map_page.abort_open_preparation('')
+                map_open.fraction = 1.
+                map_ready = True
+            else:
+                self._parse_stage_text = '地图显示'
+        if charts_ready and map_ready:
             self._awaiting_dashboards = False
             self._ready_timer.stop()
             self._progress_timer.stop()
@@ -1204,7 +1228,7 @@ class MainWindow(FluentMainWindow):
             self.loading_overlay.finish()
             self._refresh_body()
             self._refresh_exports()
-        elif time.monotonic() - self._ready_started > 60:
+        elif timed_out:
             self.on_failed('准备图表超时，请重新导入存档')
 
     # -------------------------------------------------------------- lines
@@ -1222,7 +1246,7 @@ class MainWindow(FluentMainWindow):
         return len(same_name) == 1 and str(row.get('公司名称', '')) == selected_name
 
     def filtered_lines(self):
-        from line_query_page import line_query_name
+        from line_names import line_query_name
         from line_search import line_matches_search
         query = self.query.text()
         company = self.line_company.currentData() or ""
@@ -1291,7 +1315,8 @@ class MainWindow(FluentMainWindow):
             self.show_line(line)
 
     def show_line(self, line):
-        from line_query_page import CompactFactCard, shown, line_display_value, line_query_name
+        from line_query_page import CompactFactCard, shown, line_display_value
+        from line_names import line_query_name
         from PySide6.QtGui import QAction
         self._selected_line = line
         from display_rules import display_mode

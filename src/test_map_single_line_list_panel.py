@@ -18,7 +18,7 @@ def panel(app,count=3):
 def test_browser_defaults_to_full_persistent_catalog_with_shared_labels(qt_application):
     p=panel(qt_application);spy=QSignalSpy(p.routeSelected)
     assert p.search.text()=='' and p.route_list.isVisible() and p.route_list.count()==3
-    assert p.route_list.item(0).text()=='公交1路'
+    assert p.route_list.item(0).text()=='1路'
     assert p.route_list.item(0).font().pixelSize()==14 and not p.route_list.item(0).icon().isNull()
     assert all('\n' not in p.route_list.item(i).text() and p.route_list.item(i).toolTip()=='' for i in range(3))
     p.set_state({'selected_route_id':101})
@@ -59,20 +59,20 @@ def test_ambiguous_search_highlights_first_available_then_enter_confirms(qt_appl
 def test_unavailable_route_is_named_disabled_and_cannot_emit(qt_application):
     p=panel(qt_application);spy=QSignalSpy(p.routeSelected)
     item=p.route_list.item(2)
-    assert item.text()=='公交3路' and not item.flags()&Qt.ItemFlag.ItemIsEnabled
+    assert item.text()=='3路' and not item.flags()&Qt.ItemFlag.ItemIsEnabled
     assert item.data(Qt.ItemDataRole.AccessibleDescriptionRole)=='无地图路径'
     QTest.mouseClick(p.route_list.viewport(),Qt.MouseButton.LeftButton,pos=p.route_list.visualItemRect(item).center())
     p.search.setText('3路');QTest.keyClick(p.search,Qt.Key.Key_Return)
     assert spy.count()==0 and p.state()['selected_route_id'] is None and p.route_list.isVisible()
 
 
-def test_collision_names_resolve_from_complete_catalog_even_after_search(qt_application):
+def test_company_search_keeps_the_line_query_label_for_duplicate_names(qt_application):
     from map_preset_panels import SingleLineListPanel
     catalog=[dict(id=4,name='1路',number=1,mode='bus',company_id='private-a',company_name='公司甲',selectable=True),
              dict(id=9,name='1路',number=1,mode='bus',company_id='private-b',company_name='公司乙',selectable=True)]
     p=SingleLineListPanel();p.set_routes(catalog)
-    assert [p.route_list.item(i).text() for i in range(2)]==['公司甲公交1路','公司乙公交1路']
-    p.search.setText('公司乙');assert p.route_list.count()==1 and p.route_list.item(0).text()=='公司乙公交1路'
+    assert [p.route_list.item(i).text() for i in range(2)]==['1路','1路']
+    p.search.setText('公司乙');assert p.route_list.count()==1 and p.route_list.item(0).text()=='1路'
 
 
 def test_revisit_with_same_catalog_preserves_query_selection_scroll_and_items(qt_application):
@@ -112,7 +112,7 @@ def test_browser_preserves_non_numeric_stable_identity_without_exposing_it(qt_ap
     p.set_routes([dict(routes()[0],id=identity)]);p.resize(360,550);p.show();qt_application.processEvents()
     spy=QSignalSpy(p.routeSelected);QTest.keyClick(p.search,Qt.Key.Key_Return)
     assert spy.count()==1 and spy.at(0)[0]==identity
-    assert p.route_list.item(0).text()=='公交1路' and p.state()['selected_route_id']==identity
+    assert p.route_list.item(0).text()=='1路' and p.state()['selected_route_id']==identity
 
 
 def test_revisited_setter_restores_active_route_after_unconfirmed_keyboard_browse(qt_application):

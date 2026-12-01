@@ -79,3 +79,33 @@ def test_route_geometry_memo_reuses_curves_and_lanes_without_changing_input(monk
     # A new extraction does not reuse old input's geometry at the same ID.
     road['curves'][0][-1] = (110., 0., 0.)
     assert g.route_leg(refs, {1: road}, geometry_cache={}) != expected
+
+
+def test_foreign_depot_and_its_reversing_access_road_split_operating_directions():
+    from dataclasses import replace
+
+    from map_geometry import restore_depot_turnarounds
+    from map_model import MapBuilding, MapRoad, MapRoute, MapSnapshot, MapStop, RouteDirection
+    from map_visibility import operating_leg_indices
+
+    house = MapBuilding(10, 'bus-depot-01', '发车车厂', (0., 0., 0.))
+    depot = MapBuilding(11, 'bus-depot-01', '折返车厂', (100., 0., 0.),
+                        ((90., 0., -10.), (110., 0., -10.), (110., 0., 10.), (90., 0., 10.)))
+    garage_stop = MapStop(11, '折返车厂', depot.position)
+    connector = MapStop(12, '', (100., 0., 1.), False)
+    road = MapRoad(15, 'depot-road', '', ())
+    origin = MapRoute(1, '1路', 1, 'a', '公司', 'bus', (20, 11, 21), (),
+                      RouteDirection('circular'), depot_id=10)
+    through = replace(origin, id=2, stop_ids=(20, 12, 21),
+                      leg_road_spans=(((15, 0, False, 0., 4.),), ((15, 0, True, 0., 4.),)))
+    unconfirmed = replace(through, id=3, leg_road_spans=())
+    snapshot = MapSnapshot(roads=(road,), buildings=(house, depot), stops=(garage_stop, connector),
+                           routes=(origin, through, unconfirmed))
+
+    result = restore_depot_turnarounds(snapshot)
+    assert [(r.direction.kind, r.direction.terminal_index) for r in result.routes] == [
+        ('roundtrip', 1), ('roundtrip', 1), ('circular', None)]
+    assert tuple(operating_leg_indices(result.routes[0], 'down', leg_count=2)) == (0,)
+    assert tuple(operating_leg_indices(result.routes[0], 'up', leg_count=2)) == (1,)
+    assert result.stops[0].can_stop is False
+    assert snapshot.routes[0].direction.kind == 'circular'

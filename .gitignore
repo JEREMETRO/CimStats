@@ -22,7 +22,9 @@ _build_runtime_*/
 
 /data/*
 !/data/map_assets.json
+!/data/planning-private-vehicles.json
 !/data/Assembly-CSharp.probe.dll
+!/data/Assembly-CSharp.modifier-routing.dll
 !/data/UnityEngine.dll
 /exports/*
 !/exports/CIM2_车型尺寸速度目录.csv

@@ -188,10 +188,10 @@ def test_direction_text_uses_shared_dark_blue_in_actual_paint(app):
 def test_single_line_results_preserve_passenger_filter_without_metric_text(app):
     from map_panels import MapPanelSet
     p=MapPanelSet(); p.set_options(options())
-    assert p.line_list.item(0).text()=='公交12 长途公交'
-    assert p.line_list.item(1).text()=='有轨电车23 电车'
+    assert p.line_list.item(0).text()=='12 长途公交'
+    assert p.line_list.item(1).text()=='23 电车'
     data=options(); data['lines'][1]['passengers']=None; p.set_options(data)
-    assert p.line_list.item(1).text()=='有轨电车23 电车'
+    assert p.line_list.item(1).text()=='23 电车'
     p.set_state({'passenger_min':1})
     assert p.line_list.count()==1 and p.line_list.item(0).data(Qt.ItemDataRole.UserRole)==12
 
@@ -368,3 +368,49 @@ def test_native_capacity_options_restore_six_classes_and_drive_function_filter(a
     assert not empty.snapshot.buildings
     p.set_options(query.panel_options(state=p.state(),result=empty))
     assert p.state()['building_classes']==set()
+
+
+def test_departure_filter_uses_full_save_max_and_applies_like_passengers(app):
+    from map_panels import MapPanelSet
+    data=options();data['departures_maximum']=384
+    data['lines'][0]['scheduled_departures']=384
+    data['lines'][1]['scheduled_departures']=0
+    panel=MapPanelSet();panel.set_options(data)
+    editor=panel.departures_editor
+    assert editor.axis.data_maximum==384
+    assert editor.axis.ticks[-2]==(editor.axis.finite_maximum,'400')
+    assert editor.axis.ticks[-1]==(editor.axis.maximum,'∞')
+    from PySide6.QtTest import QTest
+    QTest.keyClick(editor.axis.handles[0],Qt.Key.Key_Right)
+    assert editor.min_edit.text()=='1'
+    panel.controls['departures_min'].setText('200')
+    panel.controls['departures_max'].setText('∞')
+    assert panel.state()['departures_min'] is None
+    panel.filter_apply_buttons['departures'].click()
+    assert panel.state()['departures_min']==200 and panel.state()['departures_max'] is None
+    assert panel.line_list.count()==1
+    narrowed=dict(data,lines=[data['lines'][1]])
+    panel.set_options(narrowed)
+    assert editor.axis.ticks[-2][1]=='400'
+    assert panel.state()['departures_min']==200
+    panel.reset_filters.click()
+    assert panel.state()['departures_min'] is None and panel.state()['departures_max'] is None
+    panel.close()
+
+
+def test_departure_filter_keeps_each_integer_and_rejects_fractional_input(app):
+    from map_panels import _DeparturesRangeEditor
+    from PySide6.QtTest import QTest
+    editor=_DeparturesRangeEditor();editor.axis.set_limit(1000);editor.set_values(998,1000)
+    QTest.keyClick(editor.axis.handles[0],Qt.Key.Key_Right)
+    assert editor.values()==(999,1000)
+    QTest.keyClick(editor.axis.handles[0],Qt.Key.Key_Right)
+    assert editor.values()==(1000,1000)
+    QTest.keyClick(editor.axis.handles[0],Qt.Key.Key_Left)
+    assert editor.values()==(999,1000)
+    for value in ('1.001','-0.001'):
+        editor.min_edit.setText(value)
+        assert editor.values() is None
+    editor.axis.set_limit(0)
+    assert [text for _,text in editor.axis.ticks]==['0','∞']
+    editor.close()

@@ -5,6 +5,98 @@ from types import SimpleNamespace
 import pytest
 
 from map_canvas import MapCanvas
+
+
+def test_background_base_publishes_a_reusable_scene(qt_application):
+    from map_canvas import _BaseJob, _FrameSurface
+    from map_scene_cache import SceneVariantCache
+
+    canvas = MapCanvas()
+    surface = _FrameSurface(canvas)
+    job = _BaseJob(surface, 'source', None, False, {})
+    completed = []
+    job.signals.completed.connect(lambda key, value, owners: completed.append((key, value, owners)))
+    job.run()
+    [(key, (scene, prepared, sources), owners)] = completed
+    assert key == 'source'
+    assert id(scene.base) in owners and id(prepared) in owners
+    assert sources == (surface.snapshot.roads, surface.snapshot.junctions, surface.snapshot.buildings)
+    assert not prepared.routes
+    cache = SceneVariantCache()
+    value = (scene,prepared,sources)
+    cache.put('planning-only',value,owners,base_binding='city-base')
+    assert cache.get_base('city-base') is value
+    assert cache.get_base('another-city-base') is None
+
+
+def test_building_palette_changes_keep_mesh_and_visibility(qt_application):
+    from map_canvas import _FrameSurface
+    from map_gpu_geometry import compile_gpu_layers,recolour_building_base
+    from map_model import MapBuilding,MapSnapshot
+    from map_vector import build_vector_map
+
+    canvas=MapCanvas()
+    polygon=((0.,0.,0.),(3.,0.,0.),(3.,0.,2.),(0.,0.,2.))
+    second=((4.,0.,0.),(7.,0.,0.),(7.,0.,2.25),(4.,0.,2.25))
+    buildings=(MapBuilding(3,'asset','House',polygon[0],polygon),
+               MapBuilding(4,'asset','House',second[0],second))
+    canvas.set_snapshot(MapSnapshot(buildings=buildings))
+    old={3:'#990000',4:'#990000'}
+    new={3:'#009900',4:'#000099'}
+    canvas.set_options(building_colors=old)
+    surface=_FrameSurface(canvas)
+    prepared=build_vector_map(surface)
+    base=compile_gpu_layers(surface,prepared).base
+    assert len(prepared.buildings)==1
+    recoloured,vector=recolour_building_base(base,prepared,buildings,old,new)
+    assert recoloured.vertices is base.vertices and recoloured.indices is base.indices
+    assert recoloured.commands is base.commands and recoloured.visibility is base.visibility
+    assert recoloured.materials is not base.materials
+    assert [batch.colour for batch in vector.buildings]==[new[3],new[4]]
+    assert all(batch.members[0][1] is member for batch,(_,member) in
+               zip(vector.buildings,prepared.buildings[0].members))
+    assert vector.roads is prepared.roads and vector.connections is prepared.connections
+    assert {i for entries in vector.building_tiles.values() for i in entries}=={0,1}
+
+
+@pytest.mark.parametrize('valid_cache',[True,False])
+def test_cached_gpu_base_only_builds_cpu_vectors_if_needed(qt_application,tmp_path,monkeypatch,valid_cache):
+    from map_canvas import _FrameSurface
+    from map_gpu_geometry import compile_gpu_layers
+    from map_presentation_scene import runtime_base_path,write_base
+    import map_vector
+
+    canvas=MapCanvas()
+    canvas.resize(320,240)
+    roads=(MapRoad(1,'road','road',(((0.,0.,0.),(10.,0.,10.)),)),)
+    snapshot=MapSnapshot(roads=roads,source_hash='save',asset_signature='assets',bounds=(0,0,10,10))
+    canvas.set_snapshot(snapshot)
+    canvas._runtime_scene_cache=tmp_path
+    surface=_FrameSurface(canvas)
+    build=map_vector.build_vector_map
+    path=runtime_base_path(tmp_path,snapshot,canvas._current_base_key(),canvas.options)
+    if valid_cache:
+        write_base(path,compile_gpu_layers(surface,build(surface)).base,lambda:None)
+    else:path.write_bytes(b'invalid map base')
+
+    calls=[]
+    def record(surface,cancelled=None):
+        calls.append(surface.snapshot)
+        return build(surface,cancelled)
+    monkeypatch.setattr(map_vector,'build_vector_map',record)
+    viewport=canvas._vector_viewport
+    canvas._vector_viewport=SimpleNamespace(geometry=canvas.rect,hide=lambda:None)
+    try:
+        assert canvas._prepare_vectors() and not canvas._vector_prepared.base_complete
+        assert canvas._prepare_gpu()
+        assert canvas._vector_prepared.base_complete is not valid_cache
+        assert len(calls)==(0 if valid_cache else 1)
+        canvas._vector_paint_failed(canvas._render_key(),(*canvas.center,canvas.zoom),'test context lost')
+        assert canvas._vector_prepared.base_complete and canvas._vector_prepared.roads
+        assert len(calls)==1
+    finally:
+        canvas._vector_viewport=viewport
+        canvas.close()
 from map_model import MapBuilding, MapJunction, MapRoad, MapRoute, MapSnapshot, MapStop
 
 
@@ -13,7 +105,7 @@ def test_stale_gpu_failure_resumes_the_current_query(qt_application, monkeypatch
     calls = []
     monkeypatch.setattr(canvas, 'prepare_frame', lambda: calls.append(canvas._revision))
     canvas._revision = 2
-    canvas._gpu_job = SimpleNamespace(key=1)
+    canvas._gpu_job = SimpleNamespace(key=1,pause=None)
     canvas._gpu_failed(1, 'old query failed')
     assert canvas._gpu_job is None
     assert calls == [2]
@@ -26,7 +118,7 @@ def test_closed_canvas_ignores_stale_gpu_failure(qt_application, monkeypatch):
     calls = []
     monkeypatch.setattr(canvas, 'prepare_frame', lambda: calls.append(True))
     canvas.close()
-    canvas._gpu_job = SimpleNamespace(key=1)
+    canvas._gpu_job = SimpleNamespace(key=1,pause=None)
     canvas._gpu_failed(1, 'closed query failed')
     assert calls == []
 
