@@ -12,6 +12,7 @@ sys.path[:0] = [str(root / 'src'), str(root / 'tools')]
 from app_metadata import application_metadata, icon_directory
 from candidate_package import bundle_data, managed_data
 from build_map_native import build as build_map_native
+from build_windows_icon import qt_icon_resource
 metadata = application_metadata(root)
 if metadata.name != 'CimStats' or metadata.version != (root / 'VERSION').read_text(encoding='utf-8-sig').strip():
     raise RuntimeError('Integrate and freeze the approved CimStats VERSION before building')
@@ -103,6 +104,8 @@ exe = EXE(
     name="CimStats",
     version=version_resource,
     icon=str(icon_directory(root) / 'cimstats.ico'),
+    resources=[qt_icon_resource(icon_directory(root) / 'cimstats.ico',
+                                Path(workpath) / 'qt-icon-group.bin')],
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
