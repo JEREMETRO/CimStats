@@ -13,7 +13,7 @@ from map_planning import _write_wire
 from map_planning_modifier import ModifierTransit
 from map_planning_names import planning_stop_name
 from map_planning_runtime import NativeGraph, load_runtime
-from map_planning_timing import PlanningTiming
+from map_planning_timing import PlanningTiming, walk_signal_units
 
 
 _STATUS_MODES = {
@@ -214,6 +214,7 @@ class PlanningGraph(NativeGraph):
         result = self._road_refs(segments, first, last, True)
         refs = result['references']
         result['junction_paths'] = joints = []
+        result['signal_weights'] = weights = []
         path = S.Array.CreateInstance(self.road_segment_type, len(segments))
         for index, segment in enumerate(segments):
             path.SetValue(segment, index)
@@ -225,8 +226,9 @@ class PlanningGraph(NativeGraph):
         for index, (segment, ref) in enumerate(zip(segments, refs)):
             ref.update(min_lane=lane, max_lane=lane)
             if index + 1 < len(segments):
-                points, lane = self._walking_junction(walker, args, index, segment, lane)
+                points, lane, weight = self._walking_junction(walker, args, index, segment, lane)
                 joints.append(points)
+                weights.append(weight)
         return result
 
     def _walking_junction(self, walker, args, index, segment, lane):
@@ -241,7 +243,7 @@ class PlanningGraph(NativeGraph):
                      len(field(following, 'm_lanes')) - (2 if lane == len(field(road, 'm_lanes')) - 2 else 1))
         junction_roads = field(junction, 'm_roads')
         if junction_roads is None or not len(junction_roads):
-            return (), next_lane
+            return (), next_lane, 0
         # Run only the native crossing. Its waypoint builder also marks the
         # crossing in the scratch graph; restore every road it can touch.
         saved = []
@@ -261,17 +263,18 @@ class PlanningGraph(NativeGraph):
                 points.append((int(v.x) / 1024, int(v.y) / 1024, int(v.z) / 1024))
                 if int(field(walker, 'm_targetJunctionState')) < 0:
                     if int(field(walker, 'm_segmentIndex')) == index + 1:
-                        return tuple(points), int(field(walker, 'm_laneIndex'))
+                        weight = walk_signal_units(len(junction_roads), bool(field(junction, 'm_trafficLights')))
+                        return tuple(points), int(field(walker, 'm_laneIndex')), weight
                     break
         except S.Exception:
-            return (), next_lane
+            return (), next_lane, 0
         finally:
             for linked, first, second in saved:
                 put(linked, 'm_crossWalkState1', S.Int32(first))
                 put(linked, 'm_crossWalkState2', S.Int32(second))
             put(walker, 'm_currentRoad', None)
             put(walker, 'm_roadState', S.Int32(0))
-        return (), next_lane
+        return (), next_lane, 0
 
     def _get_stops(self, obj, *, arrival):
         if self.coverage is None:

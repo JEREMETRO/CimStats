@@ -206,6 +206,32 @@ def test_walking_uses_native_crosswalk_geometry_between_the_selected_sidewalks()
     assert route.distance_km is None
 
 
+def test_walking_signal_time_adds_wait_for_each_pass_without_changing_mileage():
+    from map_planning import NativePlanningSource
+    from map_planning_timing import walk_signal_units
+
+    assert [walk_signal_units(roads, lights) // 1024 for roads, lights in
+            ((2, True), (3, False), (3, True))] == [0, 0, 45]
+    a, b, c, d = ((x, 0, z) for x, z in ((0, 0), (10, 0), (20, 0), (20, 20)))
+    lane = MapLane(0, 0x10100, 0, 0.)
+    roads = (MapRoad(1, '', '', ((a, b),), lanes=(lane,), express=True),
+             MapRoad(2, '', '', ((c, d, c),), lanes=(lane,)))
+    reader = NativePlanningSource.__new__(NativePlanningSource)
+    reader._geometry_index = PlanningGeometry(MapSnapshot(roads=roads))
+    refs = [dict(id=identity, reverse=reverse, min_lane=0, max_lane=0)
+            for identity, reverse in ((1, False), (2, False), (1, True))]
+    data = dict(references=refs, first=[0, 0], last=[0, 0], walk=True,
+                junction_paths=[(b, c), (c, b)], signal_weights=[45 * 1024, 45 * 1024])
+    row = dict(mode='walk', status='ok', roads=[data], departure_ticks=1_000_000_000,
+               walking_model=dict(citizen_speed=100, frame_time_span=300000))
+    route = reader._route(row, None)
+    # 80m physically, including both crosswalks, plus 45m twice for the signal.
+    assert route.distance_km == .080
+    assert route.travel_time_ticks == 1_632_000_000
+    assert route.signal_delay_ticks == 864_000_000
+    assert route.arrival_ticks == 2_632_000_000
+
+
 def test_transit_draws_the_exact_saved_leg_when_the_stop_pair_repeats():
     first = (((0, 0, 0), (5, 0, 0)),)
     middle = (((5, 0, 0), (10, 0, 0)),)

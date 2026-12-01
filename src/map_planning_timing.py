@@ -107,7 +107,13 @@ class PlanningTiming:
         return vehicle_duration_ticks(distance, speed, 0, 0, self.frame)
 
 
-def walk_ticks(distance_km, model):
+def walk_signal_units(road_count, has_signals):
+    # GetRoadLength uses 35m per approach with signals and 20m without.
+    # Both cases use 10m when the junction has at most two approaches.
+    return (35 - 20) * road_count * 1024 if has_signals and road_count > 2 else 0
+
+
+def walk_ticks(distance_km, model, *, signal_units=0):
     speed = 512 * model['citizen_speed'] // 100
-    raw_distance = max(0, round(distance_km * 1000 * 1024))
+    raw_distance = max(0, round(distance_km * 1000 * 1024)) + signal_units
     return (raw_distance * 16 * model['frame_time_span'] + speed-1) // speed if speed > 0 else None

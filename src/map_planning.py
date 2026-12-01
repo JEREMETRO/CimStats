@@ -72,6 +72,7 @@ class PlanningRoute:
     geometry_adjusted: bool = False
     sampled_metrics: tuple = ()
     delivered_metrics: dict | None = None
+    signal_delay_ticks: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,10 +319,14 @@ class NativePlanningSource:
         route = route_from_native(row)
         if row.get('walking_model') is not None and route.distance_km is not None:
             from map_planning_timing import walk_ticks
-            duration = walk_ticks(route.distance_km, row['walking_model'])
-            if duration is not None:
+            model = row['walking_model']
+            base = walk_ticks(route.distance_km, model)
+            if base is not None:
+                signal_units = sum(weight for road in row['roads'] for weight in road.get('signal_weights', ()))
+                duration = walk_ticks(route.distance_km, model, signal_units=signal_units)
                 route = replace(route, travel_time_ticks=duration,
-                                arrival_ticks=route.departure_ticks+duration if route.departure_ticks is not None else None)
+                                arrival_ticks=route.departure_ticks+duration if route.departure_ticks is not None else None,
+                                signal_delay_ticks=duration-base)
         return route
 
     def plan(self, origin_id, destination_id, *, group=0, modes=MODES, departure_ticks=None, cancelled=None):
