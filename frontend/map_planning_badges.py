@@ -8,6 +8,9 @@ from stats_typography import ui_font
 import stats_tokens as tokens
 
 
+ENDPOINT_COLORS = {'起点': tokens.ERROR_COLOR, '终点': '#00875A'}
+
+
 def _filled_arrows(*polygons):
     path = QPainterPath()
     for points in polygons:
@@ -61,12 +64,13 @@ def paint_planning_role(painter, rect, role, color):
     painter.restore()
 
 
-def paint_planning_badge(painter, rect, text, color, *, line=False, role=''):
+def paint_planning_badge(painter, rect, text, color, *, line=False, role='', endpoint=False):
     color = QColor(color)
     white, ink = QColor(tokens.CARD_BG), QColor(tokens.TEXT_PRIMARY)
     painter.setPen(QPen(color, 1))
     painter.setBrush(color if line else white)
-    painter.drawRoundedRect(rect, tokens.RADIUS_CONTROL, tokens.RADIUS_CONTROL)
+    radius = rect.height() / 2 if endpoint else tokens.RADIUS_CONTROL
+    painter.drawRoundedRect(rect, radius, radius)
     text_area = rect.adjusted(6, 0, -6, 0)
     if role in _ROLES:
         icon_area = QRectF(text_area.x(), rect.center().y() - 6, 12, 12)

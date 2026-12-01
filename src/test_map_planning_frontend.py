@@ -114,7 +114,7 @@ def test_building_menu_drives_planning_overlay_and_preserves_resident_records(tm
     panel.building_menu.planning_actions['origin'].click()
     trips = panel.trip_planning
     _until(lambda: trips.manual_rows.count() == 3)
-    assert '乘车 1.13 km · 步行 0.12 km' in trips.manual_rows.item(1).data(Qt.ItemDataRole.AccessibleTextRole)
+    assert '乘车 1.13 km，步行 0.12 km' in trips.manual_rows.item(1).data(Qt.ItemDataRole.AccessibleTextRole)
 
     before = (page.canvas.snapshot, page.canvas.center, page.canvas.zoom, page.canvas.geometry(),
               page.canvas._revision)
@@ -128,9 +128,14 @@ def test_building_menu_drives_planning_overlay_and_preserves_resident_records(tm
     _until(lambda: trips.destination_rows.count() == 1)
     trips.destination_rows.itemClicked.emit(trips.destination_rows.item(0))
     assert trips.resident_rows.count() == 2
+    _until(lambda: page.planning.overlay.route is not None)
+    assert page.planning._context == 'saved_route'
+    assert trips.resident_rows.isHidden()
+    trips.back_button.click()
     trips.resident_rows.itemClicked.emit(trips.resident_rows.item(1))
     _until(lambda: page.planning.overlay.route is not None)
-    assert sources[0].calls == [('warmup',), ('plan', 1, 2, 1), ('od', 1), ('resident', 4)]
+    assert sources[0].calls == [('warmup',), ('plan', 1, 2, 1), ('od', 1), ('resident', 3), ('resident', 4)]
+    trips.back_button.click()
     trips.back_button.click()
     trips.back_button.click()
     assert trips.manual_rows.count() == 3
@@ -172,22 +177,22 @@ def test_building_menu_drives_planning_overlay_and_preserves_resident_records(tm
     assert trips.destination_rows.count() == 0
     assert source.calls[-2:] == [('od', 1), ('plan', 1, 2, 2)]
 
-    fastest = trips.manual_rows.item(1)
-    assert '102路' in fastest.data(Qt.ItemDataRole.AccessibleTextRole)
-    assert '21分' in fastest.data(Qt.ItemDataRole.AccessibleTextRole)
-    assert '候选占比 12.5%' in fastest.data(Qt.ItemDataRole.AccessibleTextRole)
-    assert trips.manual_rows.currentItem() is fastest
-    assert page.planning.overlay.route is alternative
-    options_button = trips.manual_rows.itemWidget(trips.manual_rows.item(2))
-    higher_weight = trips.manual_rows.item(3)
-    assert higher_weight.isHidden()
-    assert '其他方案' in options_button.text()
-    QTest.mouseClick(options_button, Qt.MouseButton.LeftButton)
-    assert not higher_weight.isHidden()
-    assert page.planning.overlay.route is alternative
+    higher_weight = trips.manual_rows.item(1)
+    fastest = trips.manual_rows.item(3)
     assert '45路' in higher_weight.data(Qt.ItemDataRole.AccessibleTextRole)
     assert '28分' in higher_weight.data(Qt.ItemDataRole.AccessibleTextRole)
     assert '候选占比 25%' in higher_weight.data(Qt.ItemDataRole.AccessibleTextRole)
+    assert trips.manual_rows.currentItem() is higher_weight
+    assert page.planning.overlay.route is transit
+    options_button = trips.manual_rows.itemWidget(trips.manual_rows.item(2))
+    assert fastest.isHidden()
+    assert '其他方案' in options_button.text()
+    QTest.mouseClick(options_button, Qt.MouseButton.LeftButton)
+    assert not fastest.isHidden()
+    assert page.planning.overlay.route is transit
+    assert '102路' in fastest.data(Qt.ItemDataRole.AccessibleTextRole)
+    assert '21分' in fastest.data(Qt.ItemDataRole.AccessibleTextRole)
+    assert '候选占比 12.5%' in fastest.data(Qt.ItemDataRole.AccessibleTextRole)
     assert not fastest.toolTip() and not higher_weight.toolTip()
     assert '全部 7 条合格候选' in higher_weight.data(Qt.ItemDataRole.AccessibleDescriptionRole)
     QTest.mouseClick(trips.manual_rows.viewport(), Qt.MouseButton.LeftButton,
@@ -195,21 +200,21 @@ def test_building_menu_drives_planning_overlay_and_preserves_resident_records(tm
     assert page.planning.overlay.route is transit
     assert trips.stack.currentWidget() is trips.itinerary
     labels = [trips.itinerary.item(i).text() for i in range(trips.itinerary.count())]
-    assert any('步行 50 米 · 2分' in text for text in labels)
+    assert any('步行 50 米，2分' in text for text in labels)
     assert any('上车 市民广场' in text and '下车 中央车站' in text for text in labels)
-    assert any('乘车 26分 · 等车 0分' in text for text in labels)
+    assert any('等车 0分，乘车 26分' in text for text in labels)
     assert not trips.transit_summary.toolTip()
     assert all(not trips.itinerary.item(i).toolTip() for i in range(trips.itinerary.count()))
     page.canvas.center = (5000, 5000)
     page.canvas.zoom = 1.
     page.canvas._changed()
     view_before = page.canvas.center, page.canvas.zoom, page.canvas._revision
-    trips.itinerary.itemClicked.emit(trips.itinerary.item(2))
+    trips.itinerary.itemClicked.emit(trips.itinerary.item(1))
     assert page.planning.overlay.step is walk
     assert page.canvas.center != view_before[0]
     assert (page.canvas.zoom, page.canvas._revision) == view_before[1:]
     visible_view = page.canvas.center, page.canvas.zoom
-    trips.itinerary.itemClicked.emit(trips.itinerary.item(3))
+    trips.itinerary.itemClicked.emit(trips.itinerary.item(2))
     assert page.planning.overlay.step is ride
     assert (page.canvas.center, page.canvas.zoom) == visible_view
     trips.back_button.click()
@@ -223,14 +228,21 @@ def test_building_menu_drives_planning_overlay_and_preserves_resident_records(tm
     assert page.planning.overlay.route is alternative
     assert '候选占比 12.5%' in trips.transit_summary.accessibleName()
     assert '21分' in trips.transit_summary.accessibleName()
-    assert '乘车 17分 · 等车 3分' in trips.itinerary.item(3).text()
-    trips.itinerary.itemClicked.emit(trips.itinerary.item(3))
+    assert '等车 3分，乘车 17分' in trips.itinerary.item(2).text()
+    trips.itinerary.itemClicked.emit(trips.itinerary.item(2))
     assert page.planning.overlay.step is alternative_ride
     trips.back_button.click()
     assert trips.stack.currentWidget() is trips.manual_rows
     assert not higher_weight.isHidden()
     QTest.mouseClick(options_button, Qt.MouseButton.LeftButton)
-    assert higher_weight.isHidden()
+    assert fastest.isHidden()
+
+    departure_before = trips.departure_picker.ticks
+    trips.swap_button.click()
+    _until(lambda: source.calls[-1] == ('plan', 2, 1, 2))
+    assert trips.origin_label.text() == '终点楼'
+    assert trips.destination_label.text() == '起点楼'
+    assert trips.departure_picker.ticks == departure_before
 
     page.cancel_prefetch()
     assert not trips.isVisible()
@@ -266,3 +278,39 @@ def test_small_scale_transfer_label_slides_into_a_nearby_gap():
     labels = PlanningLabels(canvas, (), ((ride, paths),), None, ())
     assert all(text != ordinary_stop.name for _, text, *_ in labels.labels)
     assert any(point == QPointF(290, 117) for point, *_ in labels.dots)
+
+
+def test_route_summary_uses_shared_badges_and_hides_unreachable_options():
+    from map_trip_planning import TripPlanningView, _SUMMARY, _summary_for
+    app = QApplication.instance() or QApplication([])
+    view = TripPlanningView()
+    step = PlanningStep(('ride', 1), 'ride', 10, 11, 'stop', 'stop', 1.25, (), line_id=24)
+    direct = PlanningRoute('public', 'ok', None, 1.25, 75, 0, (), ride_distance_km=1.25,
+                           steps=(step,), travel_time_ticks=600_000_000, pool_probability=.7)
+    transfer = replace(direct, transfers=1, pool_probability=.3)
+    unreachable = replace(direct, mode='walk', status='unreachable')
+    view.set_endpoints('棒球场', '高中', 0)
+    view.show_context('manual', '规划')
+    selected = view.show_routes((unreachable, transfer, direct), line_labels={24: '24路'},
+                                line_colors={24: '#1976D2'})
+    view.resize(360, 680)
+    view.show()
+    app.processEvents()
+    assert selected is direct
+    assert view.manual_rows.count() == 3
+    first = view.manual_rows.item(0).data(_SUMMARY)
+    second = view.manual_rows.item(2).data(_SUMMARY)
+    assert first.transfers == '直达' and second.transfers == '换乘1次'
+    assert first.lines == (('24路', '#1976D2'),)
+    assert '候选占比 70%' in first.detail and '换乘次数' not in first.detail
+    assert '·' not in first.accessible_text()
+    assert view.group_picker.mapTo(view, QPoint()).x() == view.departure_picker.calendar.mapTo(view, QPoint()).x()
+    assert view.back_button.y() >= 12
+    saved_walk = replace(direct, mode='walk', distance_scope='unavailable', distance_km=None,
+                         impedance=None, transfers=None, travel_time_ticks=None, arrival_ticks=None)
+    saved_summary = _summary_for(saved_walk, mode='步行')
+    assert (saved_summary.duration, saved_summary.arrival, saved_summary.value, saved_summary.detail) == ('', '', '', '')
+    saved_transit = _summary_for(replace(direct, distance_scope='ride'))
+    assert saved_transit.duration == saved_transit.arrival == ''
+    assert saved_transit.value == '乘车 1.25 km'
+    view.close()

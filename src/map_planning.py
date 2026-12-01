@@ -13,7 +13,7 @@ import tempfile
 from threading import Event, Lock
 import time
 
-from map_model import Path as WorldPath
+from map_model import Path as WorldPath, Point
 
 
 MODES = ('walk', 'public', 'car')
@@ -43,6 +43,7 @@ class PlanningStep:
     waiting_time_ticks: int | None = None
     departure_ticks: int | None = None
     arrival_ticks: int | None = None
+    stop_positions: tuple[tuple[int, int, Point], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,15 +100,18 @@ def _step_from_native(index, row):
                         tuple(tuple(segment) for segment in row.get('transit', ())),
                         row.get('direction_stop_name'), tuple(tuple(v) for v in row.get('passed_stop_names', ())),
                         row.get('station_count'), row.get('travel_time_ticks'), row.get('waiting_time_ticks'),
-                        row.get('departure_ticks'), row.get('arrival_ticks'))
+                        row.get('departure_ticks'), row.get('arrival_ticks'),
+                        tuple((slot, identity, tuple(point)) for slot, identity, point in row.get('stop_positions', ())))
 
 
 def route_from_native(row):
     paths = _paths(row.get('paths', ()))
+    distance_scope = row.get('distance_scope', 'trip')
     distance = (fsum(dist(a, b) for path in paths for a, b in zip(path, path[1:])) / 1000
-                if row['status'] == 'ok' and 'paths' in row and row.get('geometry_complete', True) else None)
+                if row['status'] == 'ok' and distance_scope != 'unavailable'
+                and 'paths' in row and row.get('geometry_complete', True) else None)
     return PlanningRoute(row['mode'], row['status'], row.get('reason'), distance,
-                         row.get('impedance'), row.get('transfers'), paths, row.get('distance_scope', 'trip'),
+                         row.get('impedance'), row.get('transfers'), paths, distance_scope,
                          row.get('ride_distance_km'), row.get('walk_distance_km'),
                          _paths(row.get('ride_paths', ())), _paths(row.get('walk_paths', ())),
                          tuple(_step_from_native(index, step) for index, step in enumerate(row.get('steps', ()))),

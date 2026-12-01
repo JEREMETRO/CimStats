@@ -633,6 +633,7 @@ class BuildingLineMenu(QFrame):
         self._planning_controls.setVisible(planning_available)
         self.title_label.setText(str(building_name or _field(building, 'name', '') or '建筑服务线路'))
         self.search.clear(); self._catalog_view.set_routes(routes, selected, duplicate_companies)
+        self._catalog_view.setVisible(bool(routes))
         association=_field(building,'service_lines')
         self.source_complete=bool(known and _field(association,'complete') is True and not self.source_unresolved_refs)
         available=any(route['selectable'] for route in routes)
@@ -640,7 +641,10 @@ class BuildingLineMenu(QFrame):
         self.status_label.setText('无服务线路' if confirmed_empty else '线路信息暂不可用' if not known or not available else '部分线路不可用' if not self.source_complete else '')
         self.status_label.setVisible(bool(self.status_label.text()))
         self._anchor = self.parentWidget().mapFromGlobal(global_pos)
-        self._place(); self.show(); self.raise_(); self.search.setFocus(Qt.FocusReason.PopupFocusReason)
+        self.layout().invalidate()
+        self.layout().activate()
+        self._place(); self.show(); self.raise_()
+        (self.search if routes else self.close_button).setFocus(Qt.FocusReason.PopupFocusReason)
 
     def _place(self):
         host = self.parentWidget(); margin = 8

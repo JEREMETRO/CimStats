@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QListView, QListWidgetItem, QStyleOptionViewItem
 from qfluentwidgets import ListItemDelegate, ListWidget
 
 from display_rules import format_number, format_trip_duration
-from map_planning_badges import paint_planning_badge, paint_planning_role, planning_badge_width
+from map_planning_badges import ENDPOINT_COLORS, paint_planning_badge, paint_planning_role, planning_badge_width
 from map_planning_labels import JourneyStop
 from stats_typography import ui_font
 import stats_tokens as tokens
@@ -56,6 +56,26 @@ def _walking_icon(painter, rect):
         painter.drawLine(QPointF(x + dx, y + dy), QPointF(x + end_x, y + end_y))
 
 
+def planning_chain_layout(lines, width):
+    """Use the same measured badge chain in summaries and detailed steps."""
+    x, y = 0, 0
+    for line in lines:
+        size = 16 if line is None else min(width, planning_badge_width(line[0]))
+        if x and x + size > width:
+            x, y = 0, y + 28
+        yield QRectF(x, y, size, 23), line
+        x += size + 6
+
+
+def paint_planning_chain(painter, lines, rect):
+    for badge, line in planning_chain_layout(lines, rect.width()):
+        position = badge.translated(rect.topLeft())
+        if line is None:
+            _walking_icon(painter, position)
+        else:
+            paint_planning_badge(painter, position, *line, line=True)
+
+
 def _rail(painter, x, first, last, color, dashed=False):
     painter.setPen(QPen(QColor(color), 2, Qt.PenStyle.DotLine if dashed else Qt.PenStyle.SolidLine,
                         Qt.PenCapStyle.RoundCap))
@@ -80,7 +100,7 @@ def _station_count(step):
 def _ride_timing(step):
     travel = format_trip_duration(getattr(step, 'travel_time_ticks', None))
     waiting = format_trip_duration(getattr(step, 'waiting_time_ticks', None))
-    return ' · '.join(f'{label} {duration}' for label, duration in (('乘车', travel), ('等车', waiting))
+    return '，'.join(f'{label} {duration}' for label, duration in (('等车', waiting), ('乘车', travel))
                       if duration != '—')
 
 
@@ -98,14 +118,7 @@ class _ItineraryDelegate(ListItemDelegate):
             painter.drawRoundedRect(0, y + pad, 3, height - 2 * pad, 1.5, 1.5)
 
     def _badges(self, lines, width):
-        metrics = QFontMetrics(ui_font(tokens.FONT_SIZE_CAPTION, 600))
-        x, y = 0, 0
-        for line in lines:
-            size = 16 if line is None else min(width, metrics.horizontalAdvance(line[0]) + 18)
-            if x and x + size > width:
-                x, y = 0, y + 28
-            yield QRectF(x, y, size, 23), line
-            x += size + 6
+        yield from planning_chain_layout(lines, width)
 
     def sizeHint(self, option, index):
         row = index.data(_ROW)
@@ -126,17 +139,12 @@ class _ItineraryDelegate(ListItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(option.rect).adjusted(14, 0, -14, 0)
         if row.kind == 'chain':
-            for badge, label in self._badges(row.lines, rect.width()):
-                position = badge.translated(rect.x(), rect.y() + 6)
-                if label is None:
-                    _walking_icon(painter, position)
-                else:
-                    paint_planning_badge(painter, position, *label, line=True)
+            paint_planning_chain(painter, row.lines, rect.translated(0, 6))
         elif row.kind == 'endpoint':
-            _label(painter, rect.adjusted(17, 0, 0, 0), row.text, tokens.FONT_SIZE_BODY, tokens.TEXT_PRIMARY, 600)
-            painter.setPen(QPen(QColor(tokens.ACCENT), 2))
-            painter.setBrush(QColor(tokens.CARD_BG))
-            painter.drawEllipse(QPointF(rect.x() + 3, rect.center().y()), 3.2, 3.2)
+            role, _, name = row.text.partition('  ')
+            badge = QRectF(rect.x(), rect.center().y() - 12, 44, 24)
+            paint_planning_badge(painter, badge, role, ENDPOINT_COLORS[role], line=True, endpoint=True)
+            _label(painter, rect.adjusted(52, 0, 0, 0), name, tokens.FONT_SIZE_BODY, tokens.TEXT_PRIMARY, 600)
         elif row.kind == 'connection':
             paint_planning_role(painter, QRectF(rect.x() + 17, rect.center().y() - 7, 14, 14),
                                 '换乘', tokens.TEXT_SECONDARY)
@@ -196,9 +204,11 @@ def _same_stop(entry):
 def _walk_title(entry):
     if _same_stop(entry):
         return '同站'
+    if entry.step.distance_km is None and getattr(entry.step, 'travel_time_ticks', None) is None:
+        return '步行'
     distance = _distance(entry.step.distance_km)
     duration = format_trip_duration(getattr(entry.step, 'travel_time_ticks', None))
-    return f'步行 {distance} · {duration}' if duration != '—' else f'步行 {distance}'
+    return f'步行 {distance}，{duration}' if duration != '—' else f'步行 {distance}'
 
 
 class TransitItinerary(ListWidget):
@@ -225,11 +235,11 @@ class TransitItinerary(ListWidget):
             item.setFlags(item.flags() & ~(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled))
         self.addItem(item)
 
-    def set_itinerary(self, origin, destination, entries):
+    def set_itinerary(self, origin, destination, entries, *, show_chain=True):
         self.clear()
         lines = tuple((entry.line, entry.color) if entry.step.kind == 'ride' else None
                       for entry in entries if entry.step.kind == 'ride' or entry.step.paths)
-        if lines:
+        if lines and show_chain:
             self._add(_Row('chain', lines=lines), ' → '.join(line[0] if line is not None else '步行' for line in lines))
         self._add(_Row('endpoint', f'起点  {origin}'), f'起点  {origin}')
         previous = None
@@ -237,15 +247,15 @@ class TransitItinerary(ListWidget):
             if entry.step.kind == 'ride':
                 if previous is not None and previous.step.kind == 'ride':
                     self._add(_Row('connection', '换乘'), '换乘')
-                direction = f' · {entry.direction}方向' if entry.direction else ''
+                direction = f' {entry.direction}方向' if entry.direction else ''
                 count = _station_count(entry.step)
-                title = f'上车 {entry.departure} · {entry.line}{direction} · {count} · 下车 {entry.arrival}'
+                title = f'上车 {entry.departure}，{entry.line}{direction} {count}，下车 {entry.arrival}'
                 timing = _ride_timing(entry.step)
-                self._add(_Row('ride', entry=entry, timing=timing), f'{title} · {timing}' if timing else title)
+                self._add(_Row('ride', entry=entry, timing=timing), f'{title}，{timing}' if timing else title)
             else:
                 walk = _walk_title(entry)
-                title = '同站换乘' if _same_stop(entry) else f'{"换乘 · " if entry.transfer else ""}{walk}'
-                self._add(_Row('walk', walk, entry), f'{title} · {entry.departure} → {entry.arrival}')
+                title = '同站换乘' if _same_stop(entry) else f'{"换乘 " if entry.transfer else ""}{walk}'
+                self._add(_Row('walk', walk, entry), f'{title}，{entry.departure} → {entry.arrival}')
             previous = entry
         self._add(_Row('endpoint', f'终点  {destination}'), f'终点  {destination}')
         self.scrollToTop()

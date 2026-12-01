@@ -859,16 +859,18 @@ class MainWindow(FluentMainWindow):
         page.line_requested.connect(self._open_latest_line)
         controller.thresholds_changed.connect(self.statistics_page.set_thresholds)
         self.statistics_page.set_thresholds(controller.thresholds)
+        controller.history_ready.connect(self._dashboard_history_ready)
         controller.snapshot_changed.connect(self._latest_info_ready)
         controller.query_failed.connect(lambda error: self._dashboard_failed(str(error)))
         controller.export_failed.connect(lambda error: self._notify('导出失败', str(error), error=True))
 
+    def _dashboard_history_ready(self, data, store):
+        if self.data is data and self.statistics_page.store is None:
+            self.statistics_page.set_session(dict(data, simulation_time=store.simulation_time.isoformat(sep=' ')))
+
     def _latest_info_ready(self, snapshot):
         if snapshot is None or self.data is not self.latest_info_controller.data:
             return
-        if snapshot.simulation_time is not None and self.statistics_page.store is None:
-            data = dict(self.data, simulation_time=snapshot.simulation_time.isoformat(sep=' '))
-            self.statistics_page.set_session(data)
         if self._awaiting_dashboards:
             self._check_dashboard_ready()
         self._refresh_exports()
@@ -1143,14 +1145,14 @@ class MainWindow(FluentMainWindow):
         self._awaiting_dashboards = True
         self._ready_started = time.monotonic()
         self._ready_data = data
-        self._parse_stage, self._parse_stage_text = 99, '准备图表'
-        self.loading_overlay.update_progress('准备图表')
+        self._parse_stage, self._parse_stage_text = 99, '准备图表和地图'
+        self.loading_overlay.update_progress(self._parse_stage_text)
         self._ready_timer.start()
         self.data = data
-        self.map_page.set_session(data)
-        self._map_open.begin()
         self.statistics_page.clear_session()
         self.latest_info_controller.set_session(data)
+        self.map_page.set_session(data)
+        self._map_open.begin()
         counts = data.get("counts", {})
         kind = "多人" if data.get("save_type") == "multiplayer" else "单人"
         save_name = Path(data["save_path"]).name

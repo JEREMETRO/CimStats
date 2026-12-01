@@ -1,5 +1,5 @@
 from map_planning import MODES, PlanningOD, route_from_native
-from map_model import MapBuilding, MapRoad, MapRoute, MapSnapshot, MapStop, RouteDirection
+from map_model import MapBuilding, MapLane, MapRoad, MapRoute, MapSnapshot, MapStop, RouteDirection
 from map_planning_geometry import PlanningGeometry
 from map_planning_native import _TransitLeg, _ride_runs
 from map_planning_names import planning_building_name, planning_stop_name
@@ -98,11 +98,42 @@ def test_each_public_alternative_keeps_its_own_path_score_and_arrival():
     graph.modifier = Obj(set_departure=lambda ticks: None, search_candidates=lambda *args, **kwargs: (
         Obj(path=first, cost=90, arrival_ticks=160, choice_weight=.8, pool_probability=.4, candidate_count=8),
         Obj(path=second, cost=80, arrival_ticks=180, choice_weight=.6, pool_probability=.3, candidate_count=8)))
-    rows, reason = graph._transit_paths(None, None, group=0, citizen=0, seed=1, departure_ticks=100)
+    rows, reason = graph._transit_paths(None, None, group=0, citizen=0, seed=1, walking_seed=1,
+                                       departure_ticks=100)
     assert reason is None
     assert [(r['steps'], r['impedance'], r['arrival_ticks'], r['transfers']) for r in rows] == [
         ([first], 90, 160, 0), ([second], 80, 180, 1)]
     assert [r['travel_time_ticks'] for r in rows] == [60, 80]
+
+
+def test_static_walking_request_stays_identical_when_the_departure_clock_changes():
+    from types import SimpleNamespace as Obj
+    from map_planning import NativePlanningSource
+    from map_planning_native import PlanningGraph
+
+    graph = PlanningGraph.__new__(PlanningGraph)
+    graph.source_hash, graph.routing_hash = 'save', 'routing'
+    graph._identity = int
+    graph.timing = Obj(walking_model=dict(citizen_speed=100, frame_time_span=300000))
+    curves = (((0, 0, 0), (100, 0, 0)), ((0, 0, 0), (200, 0, 0)))
+    reader = NativePlanningSource.__new__(NativePlanningSource)
+    reader._geometry_index = PlanningGeometry(MapSnapshot(roads=(MapRoad(1, '', '', curves),)))
+    seeds = []
+
+    def road_path(origin, destination, *, citizen, seed, walk, group):
+        seeds.append(seed)
+        length = (1 + seed % 2) * 32768
+        ref = dict(id=1, reverse=False, min_lane=0, max_lane=0)
+        return dict(references=[ref], first=(0, 0), last=(0, length), walk=walk), seed, None
+
+    graph._road_path = road_path
+    first, last = (reader._route(
+        graph._plan_mode('walk', 100, 200, group=0, citizen=0, departure_ticks=ticks), None)
+        for ticks in (100, 200))
+    assert seeds[0] == seeds[1]
+    assert first.paths == last.paths
+    assert first.travel_time_ticks == last.travel_time_ticks > 0
+    assert last.arrival_ticks - first.arrival_ticks == 100
 
 
 def test_od_retains_individual_identity_and_unknown_mode():
@@ -125,6 +156,56 @@ def test_native_offsets_crop_the_directional_road_drawing():
     assert route.distance_km == .05
 
 
+def test_reverse_pedestrian_search_offset_is_converted_back_to_forward_curve_position():
+    from types import SimpleNamespace as Obj
+    from map_planning_native import PlanningGraph
+
+    lane = Obj(m_length=24576, m_bezierPos=[i * 8192 for i in range(7)])
+    road = Obj(m_lanes=[lane], m_segments=(object(), object()))
+    start = Obj(m_road=road, m_typeMask=1)
+    reverse = Obj(m_road=road, m_typeMask=2)
+    graph = PlanningGraph.__new__(PlanningGraph)
+    graph.S = Obj(Object=Obj(ReferenceEquals=lambda first, second: first is second))
+    graph.field = getattr
+    endpoints = [start, reverse], [20480, 4096], [0, 0]
+    assert graph._road_endpoint(reverse, *endpoints, walk=True) == (0, 40960)
+
+
+def test_reverse_walking_keeps_bidirectional_sidewalk_geometry():
+    curve = ((0, 0, 0), (25, 0, 0), (50, 0, 0), (75, 0, 0), (100, 0, 0))
+    lane = MapLane(1, 0x10100, 0, 4.)
+    road = MapRoad(10, '', '', (curve,), lanes=(lane,))
+    geometry = PlanningGeometry(MapSnapshot(roads=(road,)))
+    ref = dict(id=10, reverse=True, min_lane=1, max_lane=1)
+    row = dict(mode='walk', status='ok', roads=[dict(references=[ref], first=[1, 24576],
+                                                    last=[1, 8192], walk=True)])
+    geometry.apply(row)
+    route = route_from_native(row)
+    assert route.paths == (((75, 0, -4), (50, 0, -4), (25, 0, -4)),)
+
+
+def test_walking_uses_native_crosswalk_geometry_between_the_selected_sidewalks():
+    a, b, c, d = ((x, 0, 0) for x in (0, 10, 20, 30))
+    crossing = (b, (15, 0, 4), c)
+    sidewalk = MapLane(0, 0x10100, 0, 0.)
+    roads = (MapRoad(1, '', '', ((a, b),), lanes=(sidewalk,)),
+             MapRoad(2, '', '', ((c, d),), lanes=(sidewalk,)))
+    geometry = PlanningGeometry(MapSnapshot(roads=roads))
+    refs = [dict(id=i, reverse=False, min_lane=0, max_lane=0) for i in (1, 2)]
+    data = dict(references=refs, first=[0, 0], last=[0, 32768], walk=True, junction_paths=[crossing])
+    row = dict(mode='walk', status='ok', roads=[data])
+    geometry.apply(row)
+    route = route_from_native(row)
+    assert route.paths == ((a, b), crossing, (c, d))
+    assert route.distance_km > .03
+
+    data['junction_paths'] = [()]
+    geometry.apply(row)
+    route = route_from_native(row)
+    assert route.paths == ((a, b), (c, d))
+    assert route.distance_km is None
+
+
 def test_transit_draws_the_exact_saved_leg_when_the_stop_pair_repeats():
     first = (((0, 0, 0), (5, 0, 0)),)
     middle = (((5, 0, 0), (10, 0, 0)),)
@@ -145,6 +226,106 @@ def test_transit_draws_the_exact_saved_leg_when_the_stop_pair_repeats():
     assert saved.walk_paths == ()
     assert saved.steps[0].distance_km is None
     assert saved.steps[1].segment_refs == ((25, 1, 1, 2),)
+
+
+def test_transit_projects_repeated_stops_onto_their_actual_ride_and_joins_continuous_paths():
+    a, b, c, d, e = ((x, 0, 0) for x in (0, 25, 50, 75, 100))
+    route = MapRoute(25, '', 25, '', '', 'bus', (1, 2, 1, 2), (),
+                     leg_paths=(((a, b), (b, c)), ((c, d),), ((d, e),)), depot_id=99)
+    stops = (MapStop(1, '首站', (30, 0, 9), True), MapStop(2, '次站', (65, 0, 9), True))
+    geometry = PlanningGeometry(MapSnapshot(routes=(route,), stops=stops))
+    row = dict(mode='public', status='ok', distance_scope='ride', steps=[
+        _step('ride', 1, 2, line_id=25, board_stop_id=1, alight_stop_id=2,
+              first_stop_index=1, last_stop_index=4,
+              transit=[(25, 1, 1, 2), (25, 2, 2, 1), (25, 3, 1, 2)])])
+    geometry.apply(row)
+    step, = route_from_native(row).steps
+    assert step.paths == ((a, b, c, d, e),)
+    assert step.stop_positions == ((1, 1, a), (2, 2, c), (3, 1, d), (4, 2, e))
+
+
+def test_transit_does_not_connect_across_missing_geometry_or_use_an_off_line_stop():
+    a, b, c = ((x, 0, 0) for x in (0, 50, 100))
+    route = MapRoute(25, '', 25, '', '', 'bus', (1, 2, 3, 4, 5), (),
+                     leg_paths=(((a, b),), (), (), ((b, c),)))
+    stops = tuple(MapStop(i, '', (i, 0, 5), True) for i in route.stop_ids)
+    geometry = PlanningGeometry(MapSnapshot(routes=(route,), stops=stops))
+    row = dict(mode='public', status='ok', distance_scope='ride', steps=[
+        _step('ride', 1, 5, line_id=25, board_stop_id=1, alight_stop_id=5,
+              first_stop_index=0, last_stop_index=4, transit=[
+                  (25, 0, 1, 2), (25, 1, 2, 3), (25, 2, 3, 4), (25, 3, 4, 5)])])
+    geometry.apply(row)
+    trip = route_from_native(row)
+    assert trip.ride_paths == ((a, b), (b, c))
+    assert trip.ride_distance_km is None
+    assert trip.steps[0].stop_positions == ((0, 1, a), (1, 2, b), (3, 4, b), (4, 5, c))
+
+
+def test_saved_transit_returns_ride_timing_without_unserialized_walk_timing():
+    from types import SimpleNamespace as Obj
+    from map_planning_native import PlanningGraph
+
+    graph = PlanningGraph.__new__(PlanningGraph)
+    graph.buildings = {100: 100}
+    graph._identity = int
+    graph._passenger_stop = lambda stop: (stop, str(stop))
+    graph._transit_leg = lambda leg: leg
+    graph._line_names = lambda line_id, line: {}
+    path = (_TransitLeg(25, 1, 2, 10, 20, 10, 20),)
+    entry = dict(citizen_id=3, origin_id=100, destination_id=200, group=0, mode='public',
+                 departure_ticks=100, has_saved_path=True)
+    graph._residents = lambda origin: [(object(), 200, entry)]
+    graph._resident_path = lambda citizen, mode: (None, path)
+    graph._public_action = lambda *args: (object(), None)
+    graph.modifier = Obj(set_departure=lambda ticks: None, saved_arrival=lambda action, path: 360, step_times=(
+        dict(travel_time_ticks=20, departure_ticks=100, arrival_ticks=120),
+        dict(travel_time_ticks=180, departure_ticks=140, arrival_ticks=320, waiting_time_ticks=20),
+        dict(travel_time_ticks=40, departure_ticks=320, arrival_ticks=360),
+    ))
+    data = graph.resident(**entry)
+    access, ride, egress = data['steps']
+    assert data['departure_ticks'] == 100
+    assert 'travel_time_ticks' not in data and 'arrival_ticks' not in data
+    assert 'travel_time_ticks' not in access and 'departure_ticks' not in access
+    assert 'travel_time_ticks' not in egress and 'arrival_ticks' not in egress
+    assert ride['travel_time_ticks'] == 180
+    assert ride['waiting_time_ticks'] == 20
+
+
+def test_saved_walking_route_keeps_geometry_without_reporting_trip_distance_or_time():
+    from types import SimpleNamespace as Obj
+    from map_planning_native import PlanningGraph
+
+    class Path(list):
+        Length = 1
+
+    segment = object()
+    stored_path = Obj(m_startSegment1=segment, m_startOffset1=0, m_startLane1=0,
+                      m_endSegment1=segment, m_endOffset1=32768, m_endLane1=0)
+    entry = dict(citizen_id=3, origin_id=100, destination_id=200, group=0, mode='walk',
+                 departure_ticks=100, has_saved_path=True)
+    road = MapRoad(10, '', '', (((0, 0, 0), (100, 0, 0)),))
+    geometry = PlanningGeometry(MapSnapshot(roads=(road,)))
+    graph = PlanningGraph.__new__(PlanningGraph)
+    graph.buildings = {100: object()}
+    graph.S = Obj(Object=Obj(ReferenceEquals=lambda first, second: first is second))
+    graph.field = lambda obj, name: getattr(obj, name, None)
+    graph._residents = lambda origin: [(object(), object(), entry)]
+    graph._resident_path = lambda citizen, mode: (stored_path, Path([segment]))
+    graph._road_endpoint = lambda segment, segments, offsets, lanes, **kwargs: (0, offsets[0])
+    graph._road_refs = lambda path, first, last, walk: dict(
+        references=[dict(id=10, reverse=False, min_lane=0, max_lane=0)],
+        first=first, last=last, walk=walk)
+    graph.timing = Obj(walking_model=(100, 300000))
+
+    row = graph.resident(**entry)
+    geometry.apply(row)
+    route = route_from_native(row)
+    assert route.paths == road.paths
+    assert route.distance_scope == 'unavailable'
+    assert 'walking_model' not in row
+    assert (route.distance_km, route.travel_time_ticks, route.arrival_ticks) == (None, None, None)
+    assert route.departure_ticks == 100
 
 
 def test_manual_transit_reports_ride_and_walk_geometry_separately():

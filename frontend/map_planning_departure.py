@@ -2,18 +2,29 @@
 from datetime import date
 
 from PySide6.QtCore import QDate, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import Flyout, FlyoutAnimationType, FlyoutViewBase, PrimaryPushButton, PushButton
 from shiboken6 import isValid
 
 from line_schedule import DAY_TICKS, TICKS_PER_SECOND
 from map_panels import _style_control
+import stats_tokens as tokens
+from stats_typography import ui_font
 from time_dial import TimeDial
 from virtual_calendar_picker import VirtualCalendarPicker
 
 
 _MINUTE_TICKS = 60 * TICKS_PER_SECOND
 _WEEKDAYS = '一二三四五六日'
+
+
+class _PlanningClockView(FlyoutViewBase):
+    def backgroundColor(self):
+        return QColor(tokens.SURFACE_SUBTLE)
+
+    def borderColor(self):
+        return QColor(tokens.BORDER)
 
 
 class PlanningDeparture(QWidget):
@@ -76,16 +87,18 @@ class PlanningDeparture(QWidget):
         initial = self.ticks
         day, offset = divmod(initial, DAY_TICKS)
         minute = offset // _MINUTE_TICKS
-        view = FlyoutViewBase()
+        view = _PlanningClockView()
         layout = QVBoxLayout(view)
         layout.setContentsMargins(10, 8, 10, 10)
-        layout.setSpacing(8)
+        layout.setSpacing(tokens.CONTROL_GAP)
         dial = TimeDial(minute)
         layout.addWidget(dial, 0, Qt.AlignmentFlag.AlignHCenter)
         actions = QHBoxLayout()
+        actions.setSpacing(tokens.CONTROL_GAP)
         actions.addStretch(1)
         cancel = _style_control(PushButton('取消'))
-        confirm = _style_control(PrimaryPushButton('确定'))
+        confirm = PrimaryPushButton('确定')
+        confirm.setFont(ui_font(tokens.FONT_SIZE_BODY))
         actions.addWidget(cancel)
         actions.addWidget(confirm)
         layout.addLayout(actions)

@@ -61,7 +61,8 @@ class PlanningGeometry:
 
     @staticmethod
     def _lanes(road, ref, mode):
-        direction = 0x200 if ref['reverse'] else 0x100
+        # Pedestrian lanes carry the forward lane flag in both directions.
+        direction = 0x300 if mode == 0x10000 else 0x200 if ref['reverse'] else 0x100
         return tuple(lane for lane in road.lanes
                      if lane.type_mask & mode and lane.type_mask & direction
                      and ref['min_lane'] <= lane.index <= ref['max_lane'])
@@ -95,8 +96,17 @@ class PlanningGeometry:
         if not refs or any(ref['id'] not in self.roads or not self.roads[ref['id']].paths for ref in refs):
             return (), False
         edges = [(self.roads[ref['id']], ref) for ref in refs]
-        lanes, turns = self._lane_chain(edges, 0x10000 if data['walk'] else 0x1000000)
+        junction_paths = data.get('junction_paths')
+        if junction_paths is None:
+            lanes, turns = self._lane_chain(edges, 0x10000 if data['walk'] else 0x1000000)
+            known = True
+        else:
+            lanes = tuple(next((lane for lane in road.lanes if lane.index == ref['min_lane']), None)
+                          for road, ref in edges)
+            known = (all(lanes) and all(junction_paths)
+                     and (len(edges) > 1 or data['first'][0] == data['last'][0]))
         paths = []
+        previous = ()
         for index, ((road, ref), lane) in enumerate(zip(edges, lanes)):
             reverse = ref['reverse']
             count = len(road.paths)
@@ -107,6 +117,7 @@ class PlanningGeometry:
                 end = data['last'][1] / 32768
             low, high = sorted((start, end))
             order = range(int(low), min(count, ceil(high)))
+            current = []
             for curve in reversed(order) if reverse else order:
                 begin, finish = max(low - curve, 0.), min(high - curve, 1.)
                 if reverse:
@@ -114,10 +125,19 @@ class PlanningGeometry:
                 center = road.paths[curve]
                 path = _slice(_shift_lane(center, lane.offset) if lane else center, begin, finish)
                 if path:
-                    paths.append(path)
-            if index < len(turns) and turns[index] is not None:
+                    current.append(path)
+            if junction_paths is not None and index and previous and current:
+                crossing = junction_paths[index - 1]
+                if crossing:
+                    # Road sampling and the native crossing use the same
+                    # lane; include its boundary waypoints in the curve.
+                    points = (previous[-1][-1], *(tuple(point) for point in crossing), current[0][0])
+                    paths.append((points[0], *(b for a, b in zip(points, points[1:]) if a != b)))
+            paths.extend(current)
+            previous = current
+            if junction_paths is None and index < len(turns) and turns[index] is not None:
                 paths.extend(turns[index].paths)
-        return tuple(paths), True
+        return tuple(paths), known
 
     def _direction_stop(self, step):
         route = self.routes.get(step.get('line_id'))
@@ -141,6 +161,31 @@ class PlanningGeometry:
         terminal = route.stop_ids[boundary]
         return terminal if terminal in self.passenger_stops else None
 
+    def _ride(self, references):
+        paths, positions = [], {}
+        current = None
+        complete = bool(references)
+        for reference in references:
+            _, slot, start, end = reference
+            leg = self.legs.get(tuple(reference))
+            if not leg:
+                current = None
+                complete = False
+                continue
+            if start in self.passenger_stops:
+                positions[slot, start] = leg[0][0]
+            if end in self.passenger_stops:
+                positions[slot + 1, end] = leg[-1][-1]
+            for path in leg:
+                if current is not None and current[-1] == path[0]:
+                    current.extend(path[1:])
+                else:
+                    current = list(path)
+                    paths.append(current)
+        return (tuple(tuple(path) for path in paths),
+                tuple((slot, identity, point) for (slot, identity), point in positions.items()),
+                complete)
+
     def _transit(self, row):
         paths = {'ride': [], 'walk': []}
         distances = {'ride': [], 'walk': []}
@@ -149,9 +194,8 @@ class PlanningGeometry:
         for step in row['steps']:
             kind = step['kind']
             if kind == 'ride':
-                legs = [self.legs.get(tuple(reference)) for reference in step['transit']]
-                pieces = tuple(path for leg in legs if leg for path in leg)
-                distance = _km(pieces) if legs and all(legs) else None
+                pieces, step['stop_positions'], known = self._ride(step['transit'])
+                distance = _km(pieces) if known else None
                 terminal = self._direction_stop(step)
                 step['direction_stop_id'] = terminal
                 step['direction_stop_name'] = native_stop_names.get(terminal) or self.passenger_stop_names.get(terminal)

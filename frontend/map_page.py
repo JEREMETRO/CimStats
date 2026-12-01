@@ -726,6 +726,7 @@ class MapPage(QWidget):
         attached=bool(source and self._prefetch_path == source)
         if not attached:self.surface._collapse_search()
         if not attached:
+            self.canvas.cancel_static_indexes()
             self._generation+=1
             for worker in self.workers:worker.requestInterruption()
             self._prefetch_path=None
@@ -778,6 +779,7 @@ class MapPage(QWidget):
     def cancel_prefetch(self):
         self._close_building_menu()
         self.canvas.cancel_base_preparation()
+        self.canvas.cancel_static_indexes()
         self.planning.set_session({})
         self.surface._collapse_search()
         self._stats_worker=None
@@ -829,6 +831,8 @@ class MapPage(QWidget):
 
     def _loaded(self,generation,snapshot):
         if generation!=self._generation:return
+        if len(snapshot.roads)+len(snapshot.buildings)+len(snapshot.junctions)>1000:
+            self.canvas.prepare_static_indexes(snapshot)
         if self._prefetch_path is not None and not self.session:
             self._prefetch_snapshot=snapshot
             return
@@ -966,6 +970,7 @@ class MapPage(QWidget):
             worker.requestInterruption()
         self._stats_worker = None
         self.canvas.cancel_base_preparation()
+        self.canvas.cancel_static_indexes()
         self._failed(self._generation, message)
 
     def apply_state(self,state):
@@ -1042,6 +1047,7 @@ class MapPage(QWidget):
 
     def stop_workers(self):
         self.canvas.cancel_base_preparation()
+        self.canvas.cancel_static_indexes()
         planning_done = self.planning.close()
         self._flush_view_save()
         if self._route_export_dialog is not None:

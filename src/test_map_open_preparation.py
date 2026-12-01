@@ -1,9 +1,67 @@
 from types import SimpleNamespace as NS
+from threading import Event
 
 import pytest
 from PySide6.QtCore import QSettings, Signal
 from PySide6.QtWidgets import QWidget
 from map_open_preparation import MapOpenPreparation
+
+
+def test_cold_native_base_starts_before_spatial_indexes_finish(qt_application, monkeypatch):
+    import map_canvas
+    from map_model import MapRoad, MapSnapshot
+
+    canvas = map_canvas.MapCanvas()
+    road = MapRoad(1, 'road', 'Road', (((0., 0., 0.), (10., 0., 10.)),))
+    canvas.snapshot = MapSnapshot(roads=(road,))
+    canvas._async_render = True
+    canvas._indexes_ready = False
+    canvas._vector_viewport = NS()
+    started = []
+    monkeypatch.setattr(map_canvas, 'QThreadPool', NS(globalInstance=lambda: NS(start=started.append)))
+    try:
+        canvas.prepare_open_gpu()
+        jobs = [job for job in started if isinstance(job, map_canvas._BaseJob)]
+        assert len(jobs) == 1 and jobs[0].allow_build
+        assert jobs[0].surface.snapshot.roads is canvas.snapshot.roads
+        assert not canvas._indexes_ready and canvas._gpu_scene is None
+    finally:
+        canvas._vector_viewport = None
+        canvas.close()
+
+
+def test_statistics_can_finish_while_the_homepage_is_still_working(qt_application, monkeypatch, tmp_path):
+    import desktop_app
+    import latest_info_controller
+    from test_latest_info_integration import session, wait_for
+
+    started, release = Event(), Event()
+    original = latest_info_controller.build_latest_info
+
+    def blocked_home(*args, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError('Homepage test was never released')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(latest_info_controller, 'build_latest_info', blocked_home)
+    monkeypatch.setattr(desktop_app, 'QSettings',
+                        lambda *_: QSettings(str(tmp_path / 'parallel.ini'), QSettings.Format.IniFormat))
+    monkeypatch.setattr(desktop_app.MainWindow, 'check_install', lambda _: None)
+    window = desktop_app.MainWindow()
+    try:
+        data = session(save=str(tmp_path / 'city.save'))
+        window.on_completed(data)
+        wait_for(qt_application, started.is_set)
+        wait_for(qt_application, lambda: window.statistics_page.snapshot is not None, timeout=3)
+        assert window.latest_info_controller.snapshot is None
+        assert window.statistics_page.store is data['_history_store']
+        assert window._awaiting_dashboards
+        release.set()
+        wait_for(qt_application, lambda: not window._awaiting_dashboards)
+    finally:
+        release.set()
+        window.close()
 
 
 def test_loading_waits_for_map_and_preserves_progress_budget(qt_application):

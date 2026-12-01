@@ -14,7 +14,7 @@ from frontend.latest_info_alerts import LatestInfoAlertsPanel
 from src.latest_info_alerts import build_latest_alerts, default_alert_filters
 from latest_info_exports import (build_share_summary, export_latest_info_png,
                                  export_latest_info_xlsx)
-from latest_info_model import build_latest_info
+from latest_info_model import build_latest_info, _simulation_time
 from statistics_model import HistoryStore, QueryCancelled
 from background_work import CooperativeCancellation
 
@@ -29,6 +29,7 @@ class _ChartIntent:
 
 
 class LatestInfoTask(QThread):
+    history_ready = Signal(int, object)
     ready = Signal(int, object)
     failed = Signal(int, object)
 
@@ -41,13 +42,16 @@ class LatestInfoTask(QThread):
         try:
             cancelled = CooperativeCancellation(self.isInterruptionRequested)
             store = self.data.get('_history_store')
+            clock = _simulation_time(self.data)
+            if clock is not None:
+                if store is None or store.simulation_time != clock:
+                    store = HistoryStore(self.data.get('history', []), clock, cancelled=cancelled)
+                if not cancelled():
+                    self.history_ready.emit(self.token, store)
             snapshot = build_latest_info(self.data, *self.scope, cancelled=cancelled)
             alerts = None
             if cancelled():
                 raise QueryCancelled()
-            if snapshot.simulation_time is not None:
-                if store is None or store.simulation_time != snapshot.simulation_time:
-                    store = HistoryStore(self.data.get('history', []), snapshot.simulation_time, cancelled=cancelled)
             if self.enabled and snapshot.simulation_time is not None:
                 owners = (snapshot.company_id,) if snapshot.company_id else tuple(key for key, _ in snapshot.companies)
                 filters = default_alert_filters(snapshot.simulation_time, owners)
@@ -62,6 +66,7 @@ class LatestInfoTask(QThread):
 
 
 class LatestInfoController(QObject):
+    history_ready = Signal(object, object)
     snapshot_changed = Signal(object)
     query_failed = Signal(object)
     export_failed = Signal(object)
@@ -143,7 +148,7 @@ class LatestInfoController(QObject):
             return
         self.data = data
         self.page.set_session(data)
-        self.schedule_query()
+        self._submit_query()
 
     def clear_session(self):
         self.data = None
@@ -168,11 +173,18 @@ class LatestInfoController(QObject):
         if self._closing or self.data is None:
             return
         worker = LatestInfoTask(self.token, self.data, self.page.scope(), self.thresholds, self.enabled, self)
+        worker.history_ready.connect(self._receive_history)
         worker.ready.connect(self._receive)
         worker.failed.connect(self._failed)
         worker.finished.connect(lambda w=worker: self._worker_finished(w))
         self.workers.append(worker)
         worker.start()
+
+    @Slot(int, object)
+    def _receive_history(self, token, store):
+        if token == self.token and self.data is not None and not self._closing:
+            self.data['_history_store'] = store
+            self.history_ready.emit(self.data, store)
 
     @Slot(int, object)
     def _receive(self, token, result):

@@ -1103,14 +1103,21 @@ class _VectorSignals(QObject):
 
 
 class _VectorJob(QRunnable):
-    def __init__(self, surface, key):
+    def __init__(self, surface, key, *, pause=None, shutdown=None):
         super().__init__()
         self.surface, self.key = surface, key
         self.signals = _VectorSignals()
         self.cancelled = threading.Event()
+        self.pause, self.shutdown = pause, shutdown
 
     def cancel(self):
         self.cancelled.set()
+
+    def _priority_cancelled(self):
+        while self.pause.is_set():
+            if self.cancelled.wait(.005) or self.shutdown.is_set():
+                return True
+        return self.cancelled.is_set() or self.shutdown.is_set()
 
     def _emit(self, name, *values):
         try:
@@ -1151,18 +1158,10 @@ class _RouteLayerJob(_VectorJob):
 class _GpuJob(_VectorJob):
     """Compile retained buffers off the GUI thread, once per map revision."""
     def __init__(self,surface,key,prepared,base=None,resource_sizes=None,*,pause=None,shutdown=None):
-        super().__init__(surface,key)
+        super().__init__(surface,key,pause=pause,shutdown=shutdown)
         self.prepared=prepared
         self.base=base
         self.resource_sizes=resource_sizes
-        self.pause=pause
-        self.shutdown=shutdown
-
-    def _priority_cancelled(self):
-        while self.pause.is_set():
-            if self.cancelled.wait(.005) or self.shutdown.is_set():
-                return True
-        return self.cancelled.is_set() or self.shutdown.is_set()
 
     def run(self):
         if self.pause is not None and self._priority_cancelled():
@@ -1230,8 +1229,8 @@ class _GpuJob(_VectorJob):
 
 class _BaseJob(_VectorJob):
     """Prepare the reusable base of another preset while the save opens."""
-    def __init__(self, surface, key, path, publish, resource_sizes, *, allow_build=True):
-        super().__init__(surface,key)
+    def __init__(self, surface, key, path, publish, resource_sizes, *, allow_build=True, pause=None, shutdown=None):
+        super().__init__(surface,key,pause=pause,shutdown=shutdown)
         self.path,self.publish,self.resource_sizes=path,publish,resource_sizes
         self.allow_build=allow_build
 
@@ -1239,7 +1238,8 @@ class _BaseJob(_VectorJob):
         from map_gpu_geometry import compile_gpu_layers
         from map_presentation_scene import cache_runtime_base,read_base,touch_runtime_base
         from map_vector import VectorMapCancelled,build_vector_map,gpu_vector_template
-        cancelled=CooperativeCancellation(self.cancelled.is_set,budget=.004,pause=.0001)
+        check=self._priority_cancelled if self.pause is not None else self.cancelled.is_set
+        cancelled=CooperativeCancellation(check,budget=.004,pause=.0001)
         try:
             base,prepared=_recolour_base_candidate(self.surface,cancelled)
             if base is None:
@@ -1516,13 +1516,15 @@ class MapCanvas(_MapDrawing, QWidget):
         self._adopt_static_gpu_base(signature)
         pending=self._static_gpu_pending(signature)
         if not pending and self._static_gpu_job is not None:self.cancel_static_gpu_base()
-        if not pending and self._scene_variants.get_mesh(signature) is None and (
-                not isinstance(binding,Path) or not binding.is_file()):
+        reusable=(pending or self._scene_variants.get_mesh(signature) is not None
+                  or (isinstance(binding,Path) and binding.is_file()))
+        if not reusable and self.isVisible():
+            # Visible interactive refresh uses the normal combined GPU job.
             self._active_base_probe=binding
             return
         if not pending:
             self.prepare_background_base(self.snapshot,self.options,owner=getattr(self,'_presentation_owner',None),
-                                         cache_only=True,active=True)
+                                         cache_only=reusable,active=True)
         self._active_base_probe=binding
         if self._open_routes_job is None and self._open_routes is None and self.options['routes'] and self.snapshot.routes:
             job=_RouteLayerJob(_FrameSurface(self),self._revision)
@@ -1566,12 +1568,16 @@ class MapCanvas(_MapDrawing, QWidget):
         surface._gpu_base_signature=signature
         surface._palette_candidate=candidate
         key=binding,object()
+        isolated=active and self._typed_gpu and not cache_only
         job=_BaseJob(surface,key,path,path is not None and owner is None,
-                     self._scene_variants.resource_sizes(),allow_build=not (active or cache_only))
+                     self._scene_variants.resource_sizes(),allow_build=not cache_only,
+                     pause=self._gpu_pause if isolated else None,
+                     shutdown=self._gpu_shutdown if isolated else None)
         self._base_jobs[key]=job
         job.signals.completed.connect(self._background_base_ready)
         job.signals.failed.connect(self._background_base_failed)
-        QThreadPool.globalInstance().start(job)
+        if isolated:self._submit_typed_gpu(job)
+        else:QThreadPool.globalInstance().start(job)
 
     @Slot(object,object,object)
     def _background_base_ready(self,key,value,resources):
@@ -1606,8 +1612,12 @@ class MapCanvas(_MapDrawing, QWidget):
         self._indexes_ready = True
 
     def prepare_static_indexes(self,snapshot):
-        if self._index_closed or self._static_index_job is not None:return
+        if self._index_closed:return
         static=replace(snapshot,routes=(),stops=())
+        key=_index_key(static)
+        if self._static_index_job is not None and self._static_index_job.key==key:return
+        if self._static_indexes is not None and _index_key(self._static_indexes.snapshot)==key:return
+        self.cancel_static_indexes()
         job=_IndexJob(static,{},None)
         self._static_index_job=job
         job.signals.completed.connect(self._static_indexes_ready)
@@ -2141,8 +2151,16 @@ class MapCanvas(_MapDrawing, QWidget):
     def stop_typed_gpu(self):
         if not self._typed_gpu:return
         self._typed_gpu_stopping=True
+        for job in self._base_jobs.values():
+            if job.pause is not None:job.cancel()
         if self._gpu_job is not None and self._gpu_job.pause is not None:
             self._gpu_job.cancel()
+
+    def _submit_typed_gpu(self,job):
+        if self._gpu_pool is None:
+            self._gpu_pool=QThreadPool(self)
+            self._gpu_pool.setMaxThreadCount(1)
+        self._gpu_pool.start(job)
 
     def _prepare_gpu(self):
         if self._gpu_key==self._revision and self._gpu_scene is not None:
@@ -2177,10 +2195,7 @@ class MapCanvas(_MapDrawing, QWidget):
         job.signals.failed.connect(self._gpu_failed)
         self._gpu_job=job
         if isolated:
-            if self._gpu_pool is None:
-                self._gpu_pool=QThreadPool(self)
-                self._gpu_pool.setMaxThreadCount(1)
-            self._gpu_pool.start(job)
+            self._submit_typed_gpu(job)
         elif self._async_render:
             QThreadPool.globalInstance().start(job)
         else:

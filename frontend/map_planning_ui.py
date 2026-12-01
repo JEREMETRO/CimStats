@@ -372,6 +372,7 @@ class PlanningController(QObject):
         self.view.itinerary.stepSelected.connect(self._select_step)
         self.view.destinationSelected.connect(self._open_destination)
         self.view.residentSelected.connect(self._open_resident)
+        self.view.swapRequested.connect(self._swap_endpoints)
         status = self.page.status
         policy = status.sizePolicy()
         policy.setRetainSizeWhenHidden(True)
@@ -540,6 +541,15 @@ class PlanningController(QObject):
             self.group = group
             self._show_manual()
 
+    def _swap_endpoints(self):
+        if self._context != 'manual' and not (self._context == 'transit' and self._itinerary_return == 'manual'):
+            return
+        self._invalidate()
+        self.origin, self.destination = self.destination, self.origin
+        if self.group is None and self.origin is not None:
+            self.group = _default_group(self.origin)
+        self._show_manual()
+
     def _open_destination(self, destination):
         if self._context != 'od':
             return
@@ -550,9 +560,11 @@ class PlanningController(QObject):
         self.overlay.set_endpoints(self.od_origin, self._buildings.get(destination))
         records = self._destinations[destination]
         self.view.show_residents(records)
-        if len(records) == 1:
-            self.view.resident_rows.setCurrentRow(0)
-            self._open_resident(records[0])
+        if records:
+            selected = next((index for index, record in enumerate(records)
+                             if record.mode is not None and record.has_saved_path), 0)
+            self.view.resident_rows.setCurrentRow(selected)
+            self._open_resident(records[selected])
 
     def _open_resident(self, entry):
         if self._context != 'residents':
@@ -572,7 +584,7 @@ class PlanningController(QObject):
             self._submit('resident_route', entry)
 
     def _back(self):
-        if self._context == 'transit':
+        if self._context in ('transit', 'saved_route'):
             self.overlay.set_step(None)
             self.view.itinerary.clearSelection()
             context = self._itinerary_return
@@ -636,6 +648,19 @@ class PlanningController(QObject):
         return entries
 
     def _ride_markers(self, step, line, board, alight, *, first, last):
+        positions = tuple(getattr(step, 'stop_positions', ()))
+        if positions:
+            markers = []
+            for slot, identity, point in positions:
+                boarding = slot == step.first_stop_index and identity == step.board_stop_id
+                alighting = slot == step.last_stop_index and identity == step.alight_stop_id
+                role = ('上车' if first else '换乘') if boarding else (
+                    ('下车' if last else '换乘') if alighting else '')
+                if not role and (identity not in self._stops or self._stops[identity].can_stop is not True):
+                    continue
+                name = board if boarding else alight if alighting else self._stop_name(identity)
+                markers.append(JourneyStop(identity, '' if name == '—' else name, tuple(point), role))
+            return tuple(markers)
         passed = tuple(getattr(step, 'passed_stop_names', ()))
         if not passed and line is not None and step.first_stop_index is not None and step.last_stop_index is not None:
             offset = int(line.depot_id is not None)
@@ -664,6 +689,12 @@ class PlanningController(QObject):
             return
         entries = self._draw_route(route)
         if not entries:
+            if self._context == 'residents' and route.status == 'ok' and self.resident is not None:
+                self._itinerary_return = 'residents'
+                self._context = 'saved_route'
+                origin, destination = self.overlay.endpoints
+                self.view.show_saved_route(route, _name(origin), _name(destination), self.resident)
+                self._sync_status()
             return
         self._itinerary_return = self._context
         self._context = 'transit'
@@ -751,7 +782,11 @@ class PlanningController(QObject):
         if operation == 'plan':
             self._manual_key = (self.origin.id, self.destination.id, self.group, self._planning_departure()) if not failed else None
             query = getattr(self.page, '_planning_query', None) or self.page.query
-            default = self.view.show_routes(result or (), line_labels=getattr(query, 'line_labels', None))
+            colors = {route.id: color_for('mode', route.mode) for route in self._geometry.routes}
+            default = self.view.show_routes(result or (), line_labels=getattr(query, 'line_labels', None),
+                                            line_colors=colors)
+            if result and all(route.status == 'unreachable' for route in result):
+                self.view.set_state('不可达')
             if default is not None and self._context == 'manual':
                 self._draw_route(default)
         elif operation == 'building_od' and not failed:

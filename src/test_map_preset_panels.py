@@ -348,11 +348,11 @@ def test_planning_label_double_click_and_keyboard_keep_selection_contract(qt_app
         QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=indicator.center())
         assert panel.state()['selected_ids'] == {99}
         QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=label)
-        assert panel.state()['selected_ids'] == {12, 99}
-        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=label)
-        assert panel.state()['selected_ids'] == {12, 99}
-        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=indicator.center())
         assert panel.state()['selected_ids'] == {99}
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=label)
+        assert panel.state()['selected_ids'] == {99}
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=indicator.center())
+        assert panel.state()['selected_ids'] == {12, 99}
         QTest.mouseDClick(view.viewport(), Qt.MouseButton.LeftButton, pos=label)
         assert panel.state()['selected_ids'] == {12, 99}
         view.setCurrentItem(item); view.setFocus()

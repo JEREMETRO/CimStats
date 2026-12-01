@@ -71,6 +71,9 @@ class PlanningGraph(NativeGraph):
         self._line_stop_names = {}
         self.citizen_type = runtime.ASM.GetType('CitizenData')
         self.stop_type = runtime.ASM.GetType('StopData')
+        self.walker_type = runtime.ASM.GetType('CharacterData')
+        self.walker_step = next(m for m in self.walker_type.GetMethods(self.flags)
+                                if m.Name == 'UpdateTargetPosition' and len(m.GetParameters()) == 1)
         self.item_type = runtime.ASM.GetType('PathManager+PathFindAction+SegmentItem')
         self.transit_type = runtime.ASM.GetType('TransportPathSegment')
         self.public_ctor = next(c for c in self.action_type.GetConstructors(self.flags)
@@ -144,13 +147,14 @@ class PlanningGraph(NativeGraph):
         path, cost = self._execute(action, (start[4], start[5], end[4], end[5]))
         if path is None:
             return None, None, 'no_native_path'
-        first = self._access_endpoint(path[0], start)
-        last = self._access_endpoint(path[path.Length - 1], end)
+        first = self._access_endpoint(path[0], start, walk=walk)
+        last = self._access_endpoint(path[path.Length - 1], end, walk=walk)
+        if walk:
+            return self._walking_road_refs(path, first, last, start, end, seed), cost, None
         data = self._road_refs(path, first, last, walk)
-        if not walk:
-            data['travel_time_ticks'] = self.timing.car_ticks(path,
-                self._raw_access_endpoint(path[0], start), self._raw_access_endpoint(path[path.Length-1], end),
-                group, seed)
+        data['travel_time_ticks'] = self.timing.car_ticks(path,
+            self._raw_access_endpoint(path[0], start), self._raw_access_endpoint(path[path.Length-1], end),
+            group, seed)
         return data, cost, None
 
     def _raw_access_endpoint(self, chosen, args):
@@ -159,16 +163,24 @@ class PlanningGraph(NativeGraph):
                 return int(lane), int(offset)
         raise ValueError('Native road path endpoint is unavailable')
 
-    def _access_endpoint(self, chosen, args):
-        return self._road_endpoint(chosen, (args[4], args[5]), (args[6], args[7]), (args[8], args[9]))
+    def _access_endpoint(self, chosen, args, *, walk):
+        return self._road_endpoint(chosen, (args[4], args[5]), (args[6], args[7]), (args[8], args[9]), walk=walk)
 
-    def _road_endpoint(self, chosen, segments, offsets, lanes):
+    def _road_endpoint(self, chosen, segments, offsets, lanes, *, walk):
         for segment, offset, lane in zip(segments, offsets, lanes):
             if self.S.Object.ReferenceEquals(segment, chosen):
                 road = self.field(segment, 'm_road')
                 selected = self.field(road, 'm_lanes')[int(lane)]
-                return int(lane), self._curve_position(selected, int(offset), road)
+                offset = int(offset)
+                if walk:
+                    # FindRoadPosition gives the reverse pedestrian search
+                    # remaining distance, while the curve table is forward.
+                    offset = self._walking_offset(segment, selected, offset)
+                return int(lane), self._curve_position(selected, offset, road)
         raise ValueError('Native result did not retain a selected road endpoint')
+
+    def _walking_offset(self, segment, lane, offset):
+        return int(self.field(lane, 'm_length')) - offset if int(self.field(segment, 'm_typeMask')) & 2 else offset
 
     def _road_refs(self, path, first, last, walk):
         refs = []
@@ -181,6 +193,85 @@ class PlanningGraph(NativeGraph):
                              min_lane=int(self.field(segment, 'm_minLane')),
                              max_lane=int(self.field(segment, 'm_maxLane'))))
         return dict(references=refs, first=first, last=last, walk=walk)
+
+    def _walking_road_refs(self, path, first, last, start, end, seed):
+        S, field, put = self.S, self.field, self.put
+        segments = list(path)
+        if len(segments) == 1 and first[0] != last[0]:
+            # CharacterData.AddPath uses a two-segment crossing when the
+            # native search finds one road with opposite endpoint sidewalks.
+            segment = segments[0]
+            road = field(segment, 'm_road')
+            lanes = field(road, 'm_lanes')
+            a, b = lanes[first[0]], lanes[last[0]]
+            start_offset = self._walking_offset(segment, a, self._raw_access_endpoint(segment, start)[1])
+            end_offset = self._walking_offset(segment, b, self._raw_access_endpoint(segment, end)[1])
+            forward = field(road, 'm_walkSegmentA')
+            backward = field(road, 'm_walkSegmentB')
+            if forward is not None and backward is not None:
+                forward_distance = int(field(a, 'm_length')) + int(field(b, 'm_length')) - start_offset - end_offset
+                segments = [forward, backward] if forward_distance < start_offset + end_offset else [backward, forward]
+        result = self._road_refs(segments, first, last, True)
+        refs = result['references']
+        result['junction_paths'] = joints = []
+        path = S.Array.CreateInstance(self.road_segment_type, len(segments))
+        for index, segment in enumerate(segments):
+            path.SetValue(segment, index)
+        walker = S.Runtime.Serialization.FormatterServices.GetUninitializedObject(self.walker_type)
+        put(walker, 'm_path', path)
+        put(walker, 'm_endLane', S.Int32(last[0]))
+        lane = first[0]
+        args = self._args(S.UInt64(seed))
+        for index, (segment, ref) in enumerate(zip(segments, refs)):
+            ref.update(min_lane=lane, max_lane=lane)
+            if index + 1 < len(segments):
+                points, lane = self._walking_junction(walker, args, index, segment, lane)
+                joints.append(points)
+        return result
+
+    def _walking_junction(self, walker, args, index, segment, lane):
+        S, field, put = self.S, self.field, self.put
+        road = field(segment, 'm_road')
+        reverse = bool(int(field(segment, 'm_typeMask')) & 2)
+        endpoint = 0 if reverse else int(field(field(road, 'm_lanes')[lane], 'm_length'))
+        junction = field(road, 'm_startJunction' if reverse else 'm_endJunction')
+        path = field(walker, 'm_path')
+        following = field(path[index + 1], 'm_road')
+        next_lane = (int(field(walker, 'm_endLane')) if index + 2 == path.Length else
+                     len(field(following, 'm_lanes')) - (2 if lane == len(field(road, 'm_lanes')) - 2 else 1))
+        junction_roads = field(junction, 'm_roads')
+        if junction_roads is None or not len(junction_roads):
+            return (), next_lane
+        # Run only the native crossing. Its waypoint builder also marks the
+        # crossing in the scratch graph; restore every road it can touch.
+        saved = []
+        for entry in junction_roads:
+            linked = field(entry, 'm_road')
+            if linked is not None:
+                saved.append((linked, field(linked, 'm_crossWalkState1'), field(linked, 'm_crossWalkState2')))
+        for name, value in (('m_segmentIndex', index), ('m_laneIndex', lane),
+                            ('m_segmentPos', endpoint), ('m_laneOffset', 0),
+                            ('m_targetJunctionState', -1), ('m_junctionState', 0), ('m_junctionPos', 0)):
+            put(walker, name, S.Int32(value))
+        points = []
+        try:
+            for _ in range(512):
+                self.walker_step.Invoke(walker, args)
+                v = field(walker, 'm_target')
+                points.append((int(v.x) / 1024, int(v.y) / 1024, int(v.z) / 1024))
+                if int(field(walker, 'm_targetJunctionState')) < 0:
+                    if int(field(walker, 'm_segmentIndex')) == index + 1:
+                        return tuple(points), int(field(walker, 'm_laneIndex'))
+                    break
+        except S.Exception:
+            return (), next_lane
+        finally:
+            for linked, first, second in saved:
+                put(linked, 'm_crossWalkState1', S.Int32(first))
+                put(linked, 'm_crossWalkState2', S.Int32(second))
+            put(walker, 'm_currentRoad', None)
+            put(walker, 'm_roadState', S.Int32(0))
+        return (), next_lane
 
     def _get_stops(self, obj, *, arrival):
         if self.coverage is None:
@@ -296,7 +387,10 @@ class PlanningGraph(NativeGraph):
             if len(step_times) != len(steps):
                 raise ValueError('Native transit timing and itinerary steps differ')
             for step, timing in zip(steps, step_times):
-                step.update(timing)
+                # Saved transit contains the vehicle chain. The scorer's
+                # access estimates do not describe saved pedestrian trips.
+                if seed is not None or step['kind'] == 'ride':
+                    step.update(timing)
         return dict(steps=steps, transfers=len(runs) - 1, transit_stop_names=list(stop_names.items()))
 
     def _public_action(self, origin, destination, group, seed):
@@ -313,7 +407,7 @@ class PlanningGraph(NativeGraph):
                                                     origins, destinations, S.UInt64(seed)))
         return action, None
 
-    def _transit_paths(self, origin, destination, *, group, citizen, seed, departure_ticks):
+    def _transit_paths(self, origin, destination, *, group, citizen, seed, walking_seed, departure_ticks):
         action, reason = self._public_action(origin, destination, group, seed)
         if action is None:
             return (), reason
@@ -329,7 +423,7 @@ class PlanningGraph(NativeGraph):
             return (), 'no_native_path'
         rows = []
         for candidate in candidates:
-            data = self._transit_refs(candidate.path, origin, destination, citizen=citizen, seed=seed,
+            data = self._transit_refs(candidate.path, origin, destination, citizen=citizen, seed=walking_seed,
                                       step_times=getattr(candidate, 'step_times', ()))
             rows.append(dict(mode='public', status='ok', impedance=candidate.cost,
                              departure_ticks=departure_ticks, arrival_ticks=candidate.arrival_ticks,
@@ -344,14 +438,15 @@ class PlanningGraph(NativeGraph):
         return rows, None
 
     def _plan_mode(self, mode, origin, destination, *, group, citizen, departure_ticks):
-        seed = _seed(self.source_hash, self.routing_hash, self._identity(origin), self._identity(destination),
-                     group, citizen, departure_ticks)
+        identity = (self.source_hash, self.routing_hash, self._identity(origin), self._identity(destination), group, citizen)
+        road_seed = _seed(*identity, 0)
         if mode == 'public':
-            rows, reason = self._transit_paths(origin, destination, group=group, citizen=citizen, seed=seed,
+            rows, reason = self._transit_paths(origin, destination, group=group, citizen=citizen,
+                                              seed=_seed(*identity, departure_ticks), walking_seed=road_seed,
                                               departure_ticks=departure_ticks)
             return rows or [dict(mode=mode, status='unreachable', reason=reason)]
         else:
-            data, cost, reason = self._road_path(origin, destination, citizen=citizen, seed=seed,
+            data, cost, reason = self._road_path(origin, destination, citizen=citizen, seed=road_seed,
                                                   walk=mode == 'walk', group=group)
             if data is not None:
                 duration = data.pop('travel_time_ticks', None)
@@ -444,7 +539,6 @@ class PlanningGraph(NativeGraph):
                         self.modifier.set_departure(departure)
                         arrival = self.modifier.saved_arrival(action, path)
                         if arrival is not None:
-                            clock.update(arrival_ticks=arrival, travel_time_ticks=arrival-departure)
                             step_times = self.modifier.step_times
                 return dict(mode=mode, status='ok', reason='saved_route', distance_scope='ride',
                             **clock, **self._transit_refs(path, origin, destination, step_times=step_times))
@@ -454,20 +548,20 @@ class PlanningGraph(NativeGraph):
                 segments = [self.field(data, f'm_{side}Segment{i}') for i in (1, 2)]
                 offsets = [self.field(data, f'm_{side}Offset{i}') for i in (1, 2)]
                 lanes = [self.field(data, f'm_{side}Lane{i}') for i in (1, 2)]
-                endpoints.append(self._road_endpoint(segment, segments, offsets, lanes))
+                endpoints.append(self._road_endpoint(segment, segments, offsets, lanes, walk=mode == 'walk'))
                 raw_endpoints.append(next((int(lane),int(offset)) for other,offset,lane in zip(segments,offsets,lanes)
                     if self.S.Object.ReferenceEquals(other,segment)))
             road = self._road_refs(path, *endpoints, mode == 'walk')
             if mode == 'walk':
-                clock['walking_model'] = self.timing.walking_model
-            else:
-                prefab = self.field(citizen, 'm_vehiclePrefab')
-                if prefab is None:
-                    car = self.field(citizen, 'm_myCar') or self.field(citizen, 'm_car')
-                    prefab = self.field(car, 'm_prefabObject')
-                duration = self.timing.car_ticks(path, *raw_endpoints, entry['group'], entry['citizen_id'], prefab)
-                clock.update(travel_time_ticks=duration,
-                             arrival_ticks=departure+duration if departure is not None else None)
+                return dict(mode=mode, status='ok', reason='saved_route', distance_scope='unavailable',
+                            roads=[road], **clock)
+            prefab = self.field(citizen, 'm_vehiclePrefab')
+            if prefab is None:
+                car = self.field(citizen, 'm_myCar') or self.field(citizen, 'm_car')
+                prefab = self.field(car, 'm_prefabObject')
+            duration = self.timing.car_ticks(path, *raw_endpoints, entry['group'], entry['citizen_id'], prefab)
+            clock.update(travel_time_ticks=duration,
+                         arrival_ticks=departure+duration if departure is not None else None)
             return dict(mode=mode, status='ok', reason='saved_route', roads=[road], **clock)
         return dict(mode=mode, status='unavailable', reason='resident_plan_missing')
 

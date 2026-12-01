@@ -8,13 +8,14 @@ from PySide6.QtGui import QColor, QFontMetrics, QFontMetricsF, QPainter
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListView, QListWidgetItem, QSizePolicy, QStackedWidget,
                                QStyleOptionViewItem, QVBoxLayout, QWidget)
 from qfluentwidgets import (BodyLabel, ComboBox, FluentIcon, IndeterminateProgressBar, ListItemDelegate, ListWidget,
-                           TransparentPushButton)
+                           TransparentPushButton, TransparentToolButton)
 
 from display_rules import format_number, format_trip_duration
 from map_model import SOCIAL_GROUPS
 from map_panels import _style_control
 from map_planning_departure import PlanningDeparture
-from map_transit_itinerary import TransitItinerary
+from map_planning_badges import ENDPOINT_COLORS, paint_planning_role
+from map_transit_itinerary import TransitItinerary, planning_chain_layout, paint_planning_chain
 from semantic_colors import SOCIAL
 from stats_typography import numeric_font, ui_font
 import stats_tokens as tokens
@@ -37,18 +38,24 @@ class _RouteSummary:
     detail: str
     mode: str = ''
     weight_hint: str = ''
+    transfers: str = ''
+    lines: tuple = ()
 
     def accessible_text(self):
-        return ' '.join(part for part in (self.mode, self.duration, self.date, self.arrival, self.value, self.detail)
+        chain = ' '.join(line[0] if line else '步行' for line in self.lines)
+        return ' '.join(part for part in (self.mode, chain, self.duration, self.date, self.arrival,
+                                          self.transfers, self.value, self.detail)
                         if part)
 
 
-def _summary_for(route, departure_ticks=None, *, mode=''):
+def _summary_for(route, departure_ticks=None, *, mode='', lines=()):
     value, detail = _route_text(route)
     ticks = getattr(route, 'travel_time_ticks', None) if route.status == 'ok' else None
     duration = format_trip_duration(ticks)
     arrival = _game_clock(getattr(route, 'arrival_ticks', None)) if route.status == 'ok' else None
     departure = _game_clock(getattr(route, 'departure_ticks', None) or departure_ticks)
+    if getattr(route, 'distance_scope', '') in ('unavailable', 'ride'):
+        duration, arrival = '', None
     day = ''
     if arrival is not None and (departure is None or arrival.date() != departure.date()):
         day = arrival.strftime('%m-%d' if departure is not None and arrival.year == departure.year else '%Y-%m-%d')
@@ -56,18 +63,22 @@ def _summary_for(route, departure_ticks=None, *, mode=''):
     probability = getattr(route, 'pool_probability', None)
     if route.status == 'ok' and route.mode == 'public' and probability is not None:
         share = '<0.01%' if 0 < probability < 0.0001 else f'{format_number(probability * 100, grouped=False)}%'
-        detail += f' · 候选占比 {share}'
+        detail += f'，候选占比 {share}'
         count = getattr(route, 'candidate_count', None)
         pool = f'全部 {count} 条合格候选' if count is not None else '全部合格候选'
         weight_hint = f'该方案的选择权重占{pool}总权重的 {share}。'
-    return _RouteSummary(duration, f'{arrival:%H:%M} 到达' if arrival is not None else '—', day,
-                         value, detail, mode, weight_hint)
+    transfers = ''
+    if route.status == 'ok' and route.mode == 'public' and route.transfers is not None:
+        transfers = '直达' if route.transfers == 0 else f'换乘{route.transfers}次'
+    arrival_text = f'{arrival:%H:%M} 到达' if arrival is not None else ('—' if duration else '')
+    return _RouteSummary(duration, arrival_text, day,
+                         value, detail, mode, weight_hint, transfers, tuple(lines))
 
 
 def _metric_rows(text, metrics, width):
     row = ''
-    for field in text.split(' · '):
-        joined = f'{row} · {field}' if row else field
+    for field in text.split('，'):
+        joined = f'{row}，{field}' if row else field
         if row and metrics.horizontalAdvance(joined) > width:
             yield row
             row = field
@@ -85,23 +96,29 @@ class _SummaryLayout:
         caption = QFontMetricsF(self.caption_font, device)
         main = QFontMetricsF(self.duration_font, device)
         natural = max(78, main.horizontalAdvance(summary.duration) + 2,
-                      caption.horizontalAdvance(summary.arrival) + 2, caption.horizontalAdvance(summary.date) + 2)
-        self.left_width = min(natural, width * .46)
+                      caption.horizontalAdvance(summary.arrival) + 2, caption.horizontalAdvance(summary.date) + 2,
+                      caption.horizontalAdvance(summary.transfers) + 2)
+        has_left = any((summary.duration, summary.arrival, summary.date, summary.transfers))
+        self.left_width = min(natural, width * .46) if has_left else 0
         if (duration_width := main.horizontalAdvance(summary.duration)) > self.left_width:
             self.duration_font.setPixelSize(max(12, int(self.duration_font.pixelSize() * self.left_width / duration_width)))
             main = QFontMetricsF(self.duration_font, device)
-        self.right_offset = self.left_width + 14
+        self.right_offset = self.left_width + 14 if has_left else 0
         self.right_width = max(1, width - self.right_offset)
-        self.main_height = ceil(main.height())
+        self.main_height = ceil(main.height()) if summary.duration else 0
         self.caption_height = ceil(caption.height())
         mode = QFontMetricsF(self.mode_font, device)
         self.mode_height = ceil(mode.height()) + 2 if summary.mode else 0
+        if summary.lines:
+            self.mode_height = ceil(max((rect.bottom() for rect, _ in
+                                         planning_chain_layout(summary.lines, self.right_width)), default=0)) + 4
         self.mode_text = mode.elidedText(summary.mode, Qt.TextElideMode.ElideRight, self.right_width)
         self.details = '\n'.join(line for text in (summary.value, summary.detail)
                                  for line in _metric_rows(text, caption, self.right_width))
         self.detail_height = ceil(caption.boundingRect(QRectF(0, 0, self.right_width, 1000),
                                                        _WRAP, self.details).height())
-        self.height = max(self.main_height + 3 + self.caption_height * (2 if summary.date else 1),
+        captions = bool(summary.arrival) + bool(summary.date) + bool(summary.transfers)
+        self.height = max(self.main_height + 3 + self.caption_height * captions,
                           self.mode_height + self.detail_height)
 
     def paint(self, painter, rect, summary):
@@ -110,7 +127,9 @@ class _SummaryLayout:
         painter.setPen(QColor(tokens.TEXT_PRIMARY))
         painter.setFont(self.duration_font)
         painter.drawText(QRectF(x, y, self.left_width, self.main_height), _WRAP, summary.duration)
-        if summary.mode:
+        if summary.lines:
+            paint_planning_chain(painter, summary.lines, QRectF(right, y, self.right_width, self.mode_height))
+        elif summary.mode:
             painter.setFont(self.mode_font)
             painter.drawText(QRectF(right, y, self.right_width, self.mode_height), _WRAP, self.mode_text)
         painter.setFont(self.caption_font)
@@ -120,6 +139,10 @@ class _SummaryLayout:
             painter.drawText(QRectF(x, arrival_y, self.left_width, self.caption_height), _WRAP, summary.date)
             arrival_y += self.caption_height
         painter.drawText(QRectF(x, arrival_y, self.left_width, self.caption_height), _WRAP, summary.arrival)
+        if summary.transfers:
+            transfer_y = arrival_y + (self.caption_height if summary.arrival else 0)
+            painter.drawText(QRectF(x, transfer_y, self.left_width, self.caption_height),
+                             _WRAP, summary.transfers)
         painter.drawText(QRectF(right, y + self.mode_height, self.right_width, self.detail_height), _WRAP, self.details)
 
 
@@ -232,10 +255,14 @@ def _route_text(route):
     value = _kilometres(route.distance_km)
     impedance = '—' if route.impedance is None else format_number(route.impedance)
     detail = f'阻抗 {impedance}'
+    if getattr(route, 'distance_scope', '') == 'unavailable':
+        value = ''
+        if route.impedance is None:
+            detail = ''
     if route.mode == 'public':
-        value = f'乘车 {_kilometres(route.ride_distance_km)} · 步行 {_kilometres(route.walk_distance_km)}'
-        transfers = '—' if route.transfers is None else str(route.transfers)
-        detail += f' · 换乘次数 {transfers}'
+        value = f'乘车 {_kilometres(route.ride_distance_km)}'
+        if route.distance_scope != 'ride' and route.walk_distance_km is not None:
+            value += f'，步行 {_kilometres(route.walk_distance_km)}'
     return value, detail
 
 
@@ -254,9 +281,12 @@ def _kilometres(distance):
     return '—' if distance is None else f'{format_number(distance)} km'
 
 
-def _public_duration_order(route):
+def _public_priority_order(route):
+    probability = getattr(route, 'pool_probability', None)
+    weight = getattr(route, 'choice_weight', None)
     ticks = getattr(route, 'travel_time_ticks', None)
-    return route.status != 'ok', ticks if type(ticks) is int and ticks >= 0 else float('inf')
+    return (route.status != 'ok', -(probability if probability is not None else weight or 0),
+            ticks if type(ticks) is int and ticks >= 0 else float('inf'))
 
 
 class _EndpointLabel(QLabel):
@@ -275,6 +305,22 @@ class _EndpointLabel(QLabel):
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter, text)
 
 
+class _SwapEndpointsButton(TransparentToolButton):
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(32, 32)
+        self.setAccessibleName('交换起终点')
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(self.rect().center())
+        painter.rotate(90)
+        paint_planning_role(painter, QRectF(-8, -8, 16, 16), '换乘',
+                            tokens.TEXT_PRIMARY if self.isEnabled() else tokens.TEXT_DISABLED)
+
+
 class TripPlanningView(QWidget):
     backRequested = Signal()
     groupChanged = Signal(int)
@@ -282,11 +328,12 @@ class TripPlanningView(QWidget):
     destinationSelected = Signal(object)
     residentSelected = Signal(object)
     departureChanged = Signal(object)
+    swapRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(0, 12, 0, 0)
         root.setSpacing(8)
         top = QHBoxLayout()
         self.title = _style_control(BodyLabel(), tokens.FONT_SIZE_BODY, tokens.TEXT_PRIMARY)
@@ -300,14 +347,24 @@ class TripPlanningView(QWidget):
         endpoints = QVBoxLayout(self.endpoints)
         endpoints.setContentsMargins(12, 0, 12, 0)
         endpoints.setSpacing(4)
-        self.origin_label = self._endpoint(endpoints, '起点')
-        self.destination_label = self._endpoint(endpoints, '终点')
+        endpoint_row = QHBoxLayout()
+        endpoint_fields = QVBoxLayout()
+        endpoint_fields.setSpacing(4)
+        self.origin_label = self._endpoint(endpoint_fields, '起点')
+        self.destination_label = self._endpoint(endpoint_fields, '终点')
+        endpoint_row.addLayout(endpoint_fields, 1)
+        self.swap_button = _SwapEndpointsButton()
+        self.swap_button.clicked.connect(self.swapRequested)
+        endpoint_row.addWidget(self.swap_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        endpoints.addLayout(endpoint_row)
         self.group_controls = QWidget()
         group_row = QHBoxLayout(self.group_controls)
         group_row.setContentsMargins(0, 0, 0, 0)
+        group_row.setSpacing(6)
         group_row.addWidget(self._caption('市民群体'))
         self.group_picker = _style_control(ComboBox())
         self.group_picker.setAccessibleName('市民群体')
+        self.group_picker.setFixedHeight(32)
         self.group_picker.setPlaceholderText('—')
         self.group_picker.addItems([GROUP_LABELS[key] for key in SOCIAL_GROUPS])
         self.group_picker.setCurrentIndex(-1)
@@ -315,6 +372,7 @@ class TripPlanningView(QWidget):
         group_row.addWidget(self.group_picker, 1)
         endpoints.addWidget(self.group_controls)
         time_row = QHBoxLayout()
+        time_row.setSpacing(6)
         time_row.addWidget(self._caption('出发时间'))
         self.departure_picker = PlanningDeparture()
         self.departure_picker.changed.connect(self.departureChanged)
@@ -384,7 +442,13 @@ class TripPlanningView(QWidget):
 
     def _endpoint(self, layout, description):
         row = QHBoxLayout()
-        row.addWidget(self._caption(description))
+        row.setSpacing(6)
+        caption = self._caption(description)
+        color = ENDPOINT_COLORS[description]
+        caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        caption.setFixedSize(44, 26)
+        caption.setStyleSheet(f'color:white;background:{color};border-radius:13px;')
+        row.addWidget(caption)
         label = _EndpointLabel()
         label.setAccessibleName(description)
         row.addWidget(label, 1)
@@ -406,25 +470,36 @@ class TripPlanningView(QWidget):
         with QSignalBlocker(self.group_picker):
             self.group_picker.setCurrentIndex(group if group is not None else -1)
         self.group_picker.setEnabled(origin != '—')
+        self.swap_button.setEnabled(origin != '—' or destination != '—')
 
     def show_context(self, context, title, *, editable_group=False):
         self.title.setText(title)
-        self.endpoints.setVisible(context in ('manual', 'transit'))
+        self.endpoints.setVisible(context in ('manual', 'transit', 'saved_route'))
         manual = context == 'manual' or editable_group
         self.group_controls.setVisible(manual)
+        self.swap_button.setVisible(manual)
         self.departure_picker.setVisible(manual)
-        self.departure_display.setVisible(context == 'transit' and not manual)
+        self.departure_display.setVisible(context in ('transit', 'saved_route') and not manual)
         self.transit_summary.setVisible(context == 'transit')
+        self.resident_rows.setVisible(context == 'residents')
         self.stack.setCurrentWidget({'manual': self.manual_rows, 'od': self.destination_rows,
-                                     'residents': self.resident_result, 'transit': self.itinerary}[context])
+                                     'residents': self.resident_result, 'saved_route': self.resident_result,
+                                     'transit': self.itinerary}[context])
+
+    def show_saved_route(self, route, origin, destination, entry):
+        self.set_endpoints(origin, destination, entry.group)
+        self.departure_display.setText(_resident_time(entry.departure_ticks) or '—')
+        self.show_context('saved_route', TRAVEL_MODES.get(route.mode, ''))
 
     def show_itinerary(self, route, origin, destination, group, entries, *, editable_group, saved_departure_ticks=None):
         departure = self.departure_picker.ticks if editable_group else saved_departure_ticks
-        self.transit_summary.set_summary(_summary_for(route, departure))
+        chain = tuple((entry.line, entry.color) if entry.step.kind == 'ride' else None for entry in entries
+                      if entry.step.kind == 'ride' or entry.step.paths)
+        self.transit_summary.set_summary(_summary_for(route, departure, lines=chain))
         self.departure_display.setText(_resident_time(saved_departure_ticks) or '—')
         self.set_endpoints(origin, destination, group)
         self.show_context('transit', TRAVEL_MODES['public'], editable_group=editable_group)
-        self.itinerary.set_itinerary(origin, destination, entries)
+        self.itinerary.set_itinerary(origin, destination, entries, show_chain=False)
 
     def set_loading(self, active):
         if active:
@@ -437,36 +512,37 @@ class TripPlanningView(QWidget):
         self.state_label.setText(text)
         self.state_label.setVisible(bool(text))
 
-    def show_routes(self, routes, *, line_labels=None):
+    def show_routes(self, routes, *, line_labels=None, line_colors=None):
         self.manual_rows.clear()
-        routes = tuple(routes)
+        routes = tuple(route for route in routes if route.status != 'unreachable')
         labels = line_labels or {}
+        colors = line_colors or {}
         default = None
         for mode in TRAVEL_MODES:
             options = [route for route in routes if route.mode == mode]
             if mode != 'public' or not options:
                 for route in options:
-                    self._add_route(route, labels)
+                    self._add_route(route, labels, colors)
                 continue
-            fastest = min(range(len(options)), key=lambda index: _public_duration_order(options[index]))
-            route = options.pop(fastest)
-            item = self._add_route(route, labels)
+            options.sort(key=_public_priority_order)
+            route = options.pop(0)
+            item = self._add_route(route, labels, colors)
             if route.status == 'ok':
                 default = route
                 self.manual_rows.setCurrentItem(item)
             if options:
-                self._add_route_options(options, labels)
+                self._add_route_options(options, labels, colors)
         return default
 
-    def _add_route(self, route, labels):
+    def _add_route(self, route, labels, colors):
         name = TRAVEL_MODES[route.mode]
-        lines = (tuple(labels.get(step.line_id) or '—' for step in getattr(route, 'steps', ())
-                       if step.kind == 'ride') if route.mode == 'public' else ())
-        title = f"{name} · {' → '.join(lines)}" if any(line != '—' for line in lines) else name
-        summary = _summary_for(route, self.departure_picker.ticks, mode=title)
-        return _add_row(self.manual_rows, title, summary.value, summary.detail, route, summary=summary)
+        lines = (tuple((labels.get(step.line_id) or '—', colors.get(step.line_id, tokens.ACCENT))
+                       if step.kind == 'ride' else None for step in getattr(route, 'steps', ())
+                       if step.kind == 'ride' or step.paths) if route.mode == 'public' else ())
+        summary = _summary_for(route, self.departure_picker.ticks, mode=name, lines=lines)
+        return _add_row(self.manual_rows, name, summary.value, summary.detail, route, summary=summary)
 
-    def _add_route_options(self, routes, labels):
+    def _add_route_options(self, routes, labels, colors):
         button = _style_control(TransparentPushButton(f'其他方案（{len(routes)}）', icon=FluentIcon.CHEVRON_RIGHT))
         button.setCheckable(True)
         toggle = QListWidgetItem()
@@ -474,7 +550,7 @@ class TripPlanningView(QWidget):
         toggle.setSizeHint(QSize(0, button.sizeHint().height() + 4))
         self.manual_rows.addItem(toggle)
         self.manual_rows.setItemWidget(toggle, button)
-        items = tuple(self._add_route(route, labels) for route in routes)
+        items = tuple(self._add_route(route, labels, colors) for route in routes)
 
         def set_expanded(expanded):
             for item in items:
@@ -501,6 +577,7 @@ class TripPlanningView(QWidget):
     def show_resident_route(self, route):
         current = self.resident_rows.currentItem()
         entry = current.data(_PAYLOAD) if current is not None else None
-        summary = _summary_for(route, getattr(entry, 'departure_ticks', None)) if route is not None else None
+        summary = (_summary_for(route, getattr(entry, 'departure_ticks', None),
+                                mode=TRAVEL_MODES.get(route.mode, '')) if route is not None else None)
         self.resident_summary.set_summary(summary)
         self.resident_summary.setVisible(summary is not None)

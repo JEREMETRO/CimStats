@@ -7,7 +7,7 @@ from math import ceil
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFontMetricsF, QPainterPath, QPainterPathStroker, QPen
 
-from map_planning_badges import paint_planning_badge, planning_badge_width
+from map_planning_badges import ENDPOINT_COLORS, paint_planning_badge, planning_badge_width
 from stats_typography import ui_font
 import stats_tokens as tokens
 
@@ -88,6 +88,7 @@ def _ride_clearance(entries):
 
 class PlanningLabels:
     def __init__(self, canvas, endpoints, entries, selected, exclusions):
+        self.canvas_zoom = canvas.zoom
         self.rect = QRectF(canvas.rect()).adjusted(4, 4, -4, -4)
         self.occupied = list(exclusions)
         self.labels = []
@@ -100,11 +101,11 @@ class PlanningLabels:
 
     def _layout(self, canvas, endpoints, entries, selected):
         endpoint_labels = []
-        for building, name, filled in zip(endpoints, ('起点', '终点'), (False, True)):
+        for building, name in zip(endpoints, ('起点', '终点')):
             if building is not None:
                 point = canvas.world_to_screen(building.position)
                 if self.rect.contains(point):
-                    self._dot(point, tokens.ACCENT, 5, filled)
+                    self._dot(point, ENDPOINT_COLORS[name], 5, True)
                     endpoint_labels.append((point, name))
 
         # A stop can be visited twice or be shared by adjacent legs. Retain
@@ -127,7 +128,7 @@ class PlanningLabels:
             self._dot(point, color, 4)
         self.occupied.extend(self._marker_boxes)
         for point, text in endpoint_labels:
-            self._label((point,), text, tokens.ACCENT)
+            self._label((point,), text, ENDPOINT_COLORS[text], badge=True, role=text)
         for point, stop, color in important:
             self._label((point,), stop.name, color, role=stop.role)
         for entry, paths in rides:
@@ -151,7 +152,9 @@ class PlanningLabels:
         height = 22
         anchors = tuple(anchors)
         horizontal, vertical = tuple(_edge_slides(width)), tuple(_edge_slides(height))
-        for distance in (8, 12, 18, 24, 32, 42, 54, 65, 92, 128):
+        distances = ((8, 12, 18, 24, 32) if self.canvas_zoom < .2 and (not badge or role)
+                     else (8, 12, 18, 24, 32, 42, 54, 65))
+        for distance in distances:
             left, top = -width - distance, -height - distance
             offsets = [(distance, -height / 2), (left, -height / 2), (-width / 2, top), (-width / 2, distance)]
             # Sliding the box along an edge leaves its gap to the anchor constant.
@@ -183,4 +186,5 @@ class PlanningLabels:
             painter.setBrush(edge if filled else white)
             painter.drawEllipse(point, radius, radius)
         for rect, text, color, line, role, _ in self.labels:
-            paint_planning_badge(painter, rect, text, color, line=line, role=role)
+            paint_planning_badge(painter, rect, text, color, line=line, role=role,
+                                 endpoint=role in ENDPOINT_COLORS)

@@ -65,6 +65,8 @@ CimStats 是 Python 3.12、PySide6 与 PySide6-Fluent-Widgets 桌面应用。保
 
 [map_frame_layers.py](../../frontend/map_frame_layers.py)在原生地图视口内保留独立底图与带线路标注的精确视角图层，以显卡纹理直接合成统计叠层。传统和模拟页面共用此入口，底图像素缓存与不可变 CPU 场景缓存分别管理自己的资源与失效条件。[map_open_preparation.py](../../frontend/map_open_preparation.py)统一打开存档的地图准备和进度权重；原生首帧在加载期间从隐藏地图页完成，进入页面后复用，地图读取与解析、底图准备与图表准备分别并行。
 
+读到不可变地图几何后即可准备道路和建筑的空间索引。确定地图筛选结果后，底图和线路缓冲区与剩余空间索引并行构建，合成完整首帧仍在 Qt 主线程完成。首页和统计页共享后台整理好的历史索引，统计页收到索引后即可开始查询，首页同时计算摘要和提醒。
+
 ## 共享界面与布局
 
 - [app_shell.py](../../frontend/app_shell.py)统一导航、页面标题、文件区和子选项卡；[ui_kit.py](../../frontend/ui_kit.py)、[stats_controls.py](../../frontend/stats_controls.py)统一控件。
