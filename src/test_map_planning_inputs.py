@@ -7,6 +7,13 @@ import pytest
 from map_planning_inputs import read_planning_inputs
 
 
+def test_packaged_kernel_matches_the_declared_modifier_compatibility():
+    from app_metadata import MODIFIER_ROUTING_VERSION,MODIFIER_ROUTING_SHA256
+    kernel=Path(__file__).resolve().parents[1]/'data'/'Assembly-CSharp.modifier-routing.dll'
+    assert MODIFIER_ROUTING_VERSION=='0.3.2'
+    assert hashlib.sha256(kernel.read_bytes()).hexdigest()==MODIFIER_ROUTING_SHA256
+
+
 GAME_ASSEMBLY = Path(__file__).resolve().parents[1] / 'game_runtime/Managed/Assembly-CSharp.dll'
 
 

@@ -18,7 +18,7 @@ class ModifierTransit:
         assembly = graph.e.ASM
         helper = assembly.GetType('CIM2ArrivalMargin')
         if helper is None or helper.GetMethod('InspectTimedChoices', graph.flags) is None:
-            raise ValueError('Modifier 0.2.9 choice inspection is unavailable')
+            raise ValueError('Modifier choice inspection is unavailable')
         self.methods = {method.Name: method for method in helper.GetMethods(graph.flags)}
         if ('RoutingChoiceVersion' not in self.methods or 'RoutingCandidatePercent' not in self.methods
                 or int(self._invoke('RoutingChoiceVersion')) != 1):

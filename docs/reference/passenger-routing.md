@@ -99,11 +99,11 @@ CimStats 的地图规划调用 Modifier 的公交寻路组件。独立进程绑�
 
 ### 选择接口版本
 
-CimStats 仅接入 Modifier 0.2.9 选择接口 v1。CimStats 调用公开 InspectTimedChoices，在未排队的独占请求上获得 sampledPaths、deliveredPaths 和完整池概率，不执行最终抽签。匿名乘客采用原生三类混合概率，真实正ID按原生 MixPassengerSeed 只设置一次类别。候选范围读取 RoutingCandidatePercent 的实际0～100整数。
+CimStats 内置 Modifier 0.3.2 算路核，使用选择接口 v1 和步行计时接口 v2。工作进程在未排队的独占请求上通过公开 `InspectTimedChoicesV2` 获得 sampledPaths、deliveredPaths 和完整池概率，不执行最终抽签。匿名乘客采用原生三类混合概率，真实正ID按原生 MixPassengerSeed 只设置一次类别。候选范围读取 RoutingCandidatePercent 的实际0～100整数。
 
 返回概率与分钟分量属于 sampledPaths；提前登车等交付调整后的 deliveredPaths 独立重算用时、费用质量分量和实际登车数。数据分别保留抽样指标、交付指标及几何调整标记。显示前五不会重算分母；全池条数未由接口提供时保留未知。同一交付链的已返回样本合并概率，原始样本及概率逐项保留。新接口的系数是游戏默认参数，属于待标定模型。
 
-私有接入按 `RoutingWalkTimingVersion` 协商第二版步行接口。`map_planning_walk.py` 为独立反序列化世界准备一次有向换乘距离，分片取出的行人请求在同一隔离路网串行独占执行；不同临时Layer共享的原生搜索暂存字段继续由该工作进程顺序使用。句柄随工作进程关闭而释放。`InspectTimedChoicesV2` 返回送达路径的六列时刻事件与实际评分，前端直接使用其时间分段；换乘距离由单倍定点单位除以1024转换为地图米。`ScoreTimedPathV2` 为居民保存链读取相同口径的评分与事件。首末接驳沿用原请求偏移，保存路径继续只展示可确认的乘车数据。能力、实际内核及参数输入的指纹随规划状态返回，正式内置内核保持现有版本。
+接入按 `RoutingWalkTimingVersion` 协商第二版步行接口。`map_planning_walk.py` 为独立反序列化世界准备一次有向换乘距离，分片取出的行人请求在同一隔离路网串行独占执行；不同临时Layer共享的原生搜索暂存字段继续由该工作进程顺序使用。句柄随工作进程关闭而释放。`InspectTimedChoicesV2` 返回送达路径的六列时刻事件与实际评分，前端直接使用其时间分段；换乘距离由单倍定点单位除以1024转换为地图米。`ScoreTimedPathV2` 为居民保存链读取相同口径的评分与事件。首末接驳沿用原请求偏移，保存路径继续只展示可确认的乘车数据。能力、实际内核及参数输入的指纹随规划状态返回。运行时版本仅在实际内核哈希匹配内置清单时标明，外部内核继续报告其实际哈希和接口能力。
 
 ### 游戏与规划的输入契约
 

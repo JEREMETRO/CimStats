@@ -70,6 +70,6 @@ def test_reduced_motion_close_remains_immediate(about, monkeypatch):
 def test_about_uses_only_the_approved_modifier_attribution(about):
     labels = [label.text() for label in about.content.findChildren(QLabel) if label.isVisible()]
     assert labels == [about.metadata.name, f'版本 {about.metadata.version}', f'作者 {about.metadata.author}',
-                      '采用CIM2 Modifier v0.2.9 算路接口', '开源协议', about.metadata.license_name]
+                      '采用CIM2 Modifier v0.3.2 算路接口', '开源协议', about.metadata.license_name]
     assert about.content.findChild(QTextEdit) is None
     assert about.license_button.isVisible() and about.notices_button.isVisible()

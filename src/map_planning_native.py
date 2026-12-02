@@ -99,11 +99,13 @@ class PlanningGraph(NativeGraph):
         percent_method = helper.GetMethod('RoutingCandidatePercent', self.flags) if helper is not None else None
         if (public_choice is None or choice_method is None or percent_method is None
                 or int(choice_method.Invoke(None, None)) != 1):
-            raise ValueError('Modifier 0.2.9 choice interface v1 is required')
+            raise ValueError('Modifier choice interface v1 is required')
         percent = int(percent_method.Invoke(None, None))
         if not 0 <= percent <= 100:
             raise ValueError('Modifier returned an invalid candidate range')
-        self.routing_status = dict(modifier_version='0.2.9', choice_interface=1,
+        from app_metadata import MODIFIER_ROUTING_VERSION,MODIFIER_ROUTING_SHA256
+        self.routing_status = dict(modifier_version=(MODIFIER_ROUTING_VERSION
+                                   if routing_hash.lower()==MODIFIER_ROUTING_SHA256 else None),choice_interface=1,
                                    candidate_percent=percent, dll_sha256=routing_hash,
                                    input_sha256=routing_inputs['source_sha256'])
         walk_version = helper.GetMethod('RoutingWalkTimingVersion',self.flags)
