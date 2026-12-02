@@ -201,7 +201,8 @@ class PlanningGeometry:
                 step['direction_stop_name'] = native_stop_names.get(terminal) or self.passenger_stop_names.get(terminal)
             elif step.get('road') is not None:
                 pieces, known = self._road_paths(step['road'])
-                distance = _km(pieces) if known else None
+                distance = (step['distance_km'] if step.get('distance_authoritative')
+                            else _km(pieces) if known else None)
             else:
                 pieces, distance = (), step.get('distance_km')
             step.update(paths=pieces, distance_km=distance)

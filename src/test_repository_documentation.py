@@ -136,7 +136,7 @@ def test_formal_release_download_matches_published_version_and_retains_010_histo
     published = re.search(r'当前正式版为 \*\*(\d+\.\d+\.\d+)\*\*', release).group(1)
     assert f'CimStats_x64_v{published}.exe' in readme
     assert f'/releases/tag/v{published}' in readme
-    assert f'## {version} - ' in notes
+    assert re.search(rf'^## {re.escape(version)} (?:-|·) (?:\d{{4}}-\d{{2}}-\d{{2}}|未发布)$',notes,re.MULTILINE)
     historical_notes = notes.split('## 0.1.0 - 2026-10-03', 1)[1].split('## CimStats 0.1.0', 1)[0]
     assert '## 0.1.0 - 2026-10-03' in notes
     assert '悬停标签' in historical_notes and '背景颜色' in historical_notes and '控件显示被截断' in historical_notes

@@ -59,6 +59,7 @@ def test_map_worker_scripts_packaged():
     bundled={Path(source).relative_to(root).as_posix() for source,_ in module.bundle_data(root)}
     assert 'src/patch_singleton_probe.py' in bundled
     assert 'data/map_assets.json' in bundled
+    assert 'data/planning-building-doors.json' in bundled
 
 def test_save_filter_state_does_not_leak(tmp_path):
     import json

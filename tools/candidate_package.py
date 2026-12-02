@@ -35,6 +35,7 @@ SCRIPT_DATA = ('extract_runtime_data.py', 'patch_singleton_probe.py', 'build_lin
 STATIC = ('data/map_assets.json', 'frontend/static/cimstats/map.svg', 'frontend/static/app.css', 'frontend/static/app.js', 'frontend/static/cimstats/home-decoration.svg',
           'frontend/templates/index.html')
 STATIC += ('data/planning-private-vehicles.json',)
+STATIC += ('data/planning-building-doors.json',)
 ICON_DIR = 'frontend/static/branding/cimstats/'
 ICON_NAMES = ('cimstats.ico', 'cimstats-symbol.svg', 'cimstats-symbol-16.svg', 'cimstats-symbol-20.svg', 'cimstats-symbol-24.svg',
               *[f'cimstats-{n}.png' for n in (16,20,24,32,40,48,64,96,128,256,512)])

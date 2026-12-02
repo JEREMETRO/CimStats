@@ -16,6 +16,7 @@
 | [audit_company_period.py](../../src/audit_company_period.py)、[validate_company_period.py](../../src/validate_company_period.py) | 周化财务与报表范围核对 |
 | [dashboard_qa.py](../../tools/dashboard_qa.py)、[legacy_ui_qa.py](../../tools/legacy_ui_qa.py) | 本地界面检查，证据写入忽略的工作目录 |
 | [candidate_package.py](../../tools/candidate_package.py) | 显式源码／文档清单、构建输入快照和候选包核验，不自动发布 |
+| [build_planning_prefabs.py](../../tools/build_planning_prefabs.py) | 从安装游戏的原始素材提取建筑入口坐标，供原生行人道路接入使用 |
 | [release_preflight.py](../../tools/release_preflight.py) | 只读文件与文档链接预检，报告不等于发布批准 |
 
 主流程推荐使用桌面程序打开或拖入存档。命令行解析示例：

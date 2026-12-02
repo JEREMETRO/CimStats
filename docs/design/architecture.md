@@ -29,6 +29,8 @@ CimStats 是 Python 3.12、PySide6 与 PySide6-Fluent-Widgets 桌面应用。保
 
 ## 地图模型与查询
 
+解析和模拟入口共用 [map_planning.py](../../src/map_planning.py) 的独占工作进程。[map_planning_prefabs.py](../../src/map_planning_prefabs.py) 在反序列化前恢复原始建筑入口，[map_planning_walk.py](../../src/map_planning_walk.py) 管理同一内核的有向行人准备及送达时刻事件，[map_planning_modifier.py](../../src/map_planning_modifier.py) 通过公开接口读取候选与保存路径评分。几何装配只负责绘图和物理里程，不覆盖原生公交时间或效用。未准备、过期和失败不得转换为不可达。
+
 地图快照接管先完成隐藏页面的实际布局，再按画布可用尺寸恢复或拟合视角；独立地图页面与主窗口堆叠页共用此入口，不能用未布局的初始尺寸固定全城缩放。快照接管、首帧准备和异步绘制失败均结束加载状态，在地图底栏保留失败原因并释放当前请求，重新进入地图可重试。后台探针生成与元数据恢复复用同一次源程序集元数据读取，恢复后的探针内容与独立读取一致；不增加持久化存档缓存，也不省略地图对象。
 
 [map_vector.py](../../frontend/map_vector.py)从独立查询快照准备世界坐标矢量批次，保留道路、建筑和真实路口几何。[map_canvas.py](../../frontend/map_canvas.py)维护数据代次、导航、命中和导出状态，[map_vector_canvas.py](../../frontend/map_vector_canvas.py)负责原生矢量呈现。世界几何与屏幕符号分别变换，缩放按当前尺度更新线宽与细节。地图页面及搜索、图例、规划菜单保持既有控件结构。

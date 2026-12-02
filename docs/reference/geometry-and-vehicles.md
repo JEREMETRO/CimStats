@@ -1,5 +1,9 @@
 # 可读取的几何与车型参数
 
+## 建筑入口
+
+规划使用的 `data/planning-building-doors.json` 保存原始建筑模型的 `m_doorPositions` 定点坐标三元组。`tools/build_planning_prefabs.py` 从安装素材提取，规划工作进程在反序列化前恢复到相同原生模型，随后由原生 `GetDoorPosition` 选择并旋转入口。缺少某模型的元数据视为准备失败，不静默改用建筑中心。该目录与地图轮廓目录分开，入口更新不要求重绘已有底图。
+
 ## 车型资产
 
 从安装目录 `CIM2_Data/Data/Bundles` 的车型资产中可读取：

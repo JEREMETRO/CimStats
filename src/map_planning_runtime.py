@@ -49,6 +49,8 @@ def load_runtime(config):
     else:
         raise ValueError('Native routing requires the original road type catalogue')
     _install_catalog(runtime_api, catalog)
+    from map_planning_prefabs import install_building_doors
+    install_building_doors(runtime_api,config['runtime_data'])
     from map_planning_timing import install_vehicle_catalog
     install_vehicle_catalog(runtime_api, config['runtime_data'])
     root, _ = runtime_api.load_root(True)

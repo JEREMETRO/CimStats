@@ -191,6 +191,7 @@ class NativePlanningSource:
         self._input_assembly = None
         self._input_identity = None
         self._kernel_identity = None
+        self._building_identity = None
         self.planning_inputs = None
         self.routing_status = None
 
@@ -223,13 +224,17 @@ class NativePlanningSource:
         if self._identity is not None and _file_identity(self.save_path) != self._identity:
             raise RuntimeError('Planning save changed after loading')
         if self._process is not None and self._process.poll() is None:
+            from map_planning_prefabs import CATALOG
             if (self._input_identity == _file_identity(self._input_assembly)
-                    and self._kernel_identity == _file_identity(self._assembly)):
+                    and self._kernel_identity == _file_identity(self._assembly)
+                    and self._building_identity == _file_identity(self._geometry_service.runtime_data/CATALOG)):
                 return
             self._plans.clear()
         self._stop()
         self._identity = _file_identity(self.save_path)
         service = self._geometry_service
+        from map_planning_prefabs import CATALOG
+        self._building_identity = _file_identity(service.runtime_data/CATALOG)
         from map_planning_inputs import read_planning_inputs
         self._assembly = _routing_assembly(service, self._configured_assembly)
         self._kernel_identity = _file_identity(self._assembly)

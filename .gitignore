@@ -23,6 +23,7 @@ _build_runtime_*/
 /data/*
 !/data/map_assets.json
 !/data/planning-private-vehicles.json
+!/data/planning-building-doors.json
 !/data/Assembly-CSharp.probe.dll
 !/data/Assembly-CSharp.modifier-routing.dll
 !/data/UnityEngine.dll

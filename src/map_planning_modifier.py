@@ -63,6 +63,20 @@ class ModifierTransit:
             seen.add(identity)
             self.put(head, 'm_gameState', state)
             head = self.field(head, 'm_nextLine')
+        self.walk = None
+        walk_version = self.methods.get('RoutingWalkTimingVersion')
+        walk_version = int(walk_version.Invoke(None,None)) if walk_version is not None else 1
+        if walk_version not in (1,2):
+            raise ValueError('Unsupported Modifier pedestrian timing interface')
+        if walk_version == 2:
+            if 'InspectTimedChoicesV2' not in self.methods or assembly.GetType('CIM2WalkTiming') is None:
+                raise ValueError('Modifier advertised an incomplete pedestrian timing interface')
+            from map_planning_walk import OfflineWalkTiming
+            self.walk = OfflineWalkTiming(graph,self.manager,self.new)
+
+    def close(self):
+        if self.walk is not None:
+            self.walk.close()
 
     def _invoke(self, method, *args):
         return self.methods[method].Invoke(None, self.args(*args))
@@ -163,6 +177,25 @@ class ModifierTransit:
         """Score the stored path; cancel its request without searching a new path."""
         self.arrival_ticks = None
         self.step_times = ()
+        if self.walk is not None:
+            method = self.methods.get('ScoreTimedPathV2')
+            if method is None:
+                raise ValueError('Modifier v2 saved-path scoring is unavailable')
+            _,gap,buffer = self.graph.routing_service
+            args = self.args(self.walk.prepare(),action,path,self.S.Int64(self.clock.Ticks),
+                             self.S.Int32(gap),self.S.Int32(buffer),None,None)
+            status = int(method.Invoke(None,args))
+            if status == 4:
+                return None
+            if status != 1:
+                raise ValueError(f'Modifier saved-path inspection failed with status {status}')
+            from map_planning_walk import delivered_events
+            groups = [self.field(node,'m_groupObject') for node in path]
+            fare_groups = 1+sum(not self.S.Object.ReferenceEquals(a,b) for a,b in zip(groups,groups[1:]))
+            units = max(1.,int(self._invoke('TimedProxy',self.S.Int64(TICKS_PER_MINUTE),self.graph.game)))
+            self.step_times,_,self.arrival_ticks = delivered_events(args[6],self._path_key(path),
+                int(self.clock.Ticks),args[7],fare_groups,int(self.field(action,'m_groupPenalty')),units,0)
+            return self.arrival_ticks
         self.enqueue.Invoke(self.manager, self.args(self.S.Int32(3), action))
         job = self.field(action, 'CIM2_TransitJob')
         if job is None:
@@ -215,6 +248,8 @@ class ModifierTransit:
         seed, taste = field(action, 'm_randomSeed'), field(action, 'CIM2_TransitTaste')
         try:
             self._mix_planning_seed(action, origin, destination, citizen, group)
+            if self.walk is not None:
+                return self._inspect_v2(action,gap,buffer,percent,limit)
             args = self.args(action, S.Int32(self._invoke('CorrectedMaxLines')), S.Int32(gap),
                              S.Int32(buffer), S.Int32(limit), None, None, None)
             count = int(self.methods['InspectTimedChoices'].Invoke(None, args))
@@ -225,6 +260,37 @@ class ModifierTransit:
         finally:
             self.put(action, 'm_randomSeed', S.UInt64(seed))
             self.put(action, 'CIM2_TransitTaste', S.Int32(taste))
+
+    def _inspect_v2(self,action,gap,buffer,percent,limit):
+        from map_planning_walk import delivered_events
+        S = self.S
+        handle = self.walk.prepare()
+        args = self.args(handle,action,S.Int32(self._invoke('CorrectedMaxLines')),S.Int32(gap),
+                         S.Int32(buffer),S.Int32(limit),None,None,None,None,None)
+        status = int(self.methods['InspectTimedChoicesV2'].Invoke(None,args))
+        if status != 1:
+            raise ValueError(f'Modifier delivered choice inspection failed with status {status}')
+        sampled,delivered,metrics,events,scores = (args[i] for i in range(6,11))
+        count = len(delivered)
+        if count>limit or any(len(rows)!=count for rows in (sampled,metrics,events,scores)):
+            raise ValueError('Invalid Modifier v2 choice inspection result')
+        penalty = int(self.field(action,'m_groupPenalty'))
+        units = max(1.,int(self._invoke('TimedProxy',S.Int64(TICKS_PER_MINUTE),self.graph.game)))
+        taste = int(self.field(action,'CIM2_TransitTaste'))
+        choices = []
+        for sample,path,values,rows,score in zip(sampled,delivered,metrics,events,scores):
+            key = self._path_key(path)
+            before = inspect_sample_metrics(self._path_key(sample),values)
+            if before['taste_code'] != taste:
+                raise ValueError('Modifier reported a different passenger type')
+            groups = [self.field(node,'m_groupObject') for node in path]
+            fare_groups = 1+sum(not S.Object.ReferenceEquals(a,b) for a,b in zip(groups,groups[1:]))
+            steps,actual,arrival = delivered_events(rows,key,int(self.clock.Ticks),score,
+                                                    fare_groups,penalty,units,taste)
+            choices.append((key,TransitAlternative(path,int(score[0]),arrival,None,
+                before['pool_probability'],None,0,steps,choice_version=1,candidate_percent=percent,
+                geometry_adjusted=before['path']!=key,sampled_metrics=(before,),delivered_metrics=actual)))
+        return combine_inspected_choices(choices,pool_complete=count<limit,invalid_count=0)
 
     def _inspected_deliveries(self, action, gap, buffer, percent, limit, sampled, delivered, metrics):
         choices = []

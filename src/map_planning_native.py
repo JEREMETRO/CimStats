@@ -106,6 +106,9 @@ class PlanningGraph(NativeGraph):
         self.routing_status = dict(modifier_version='0.2.9', choice_interface=1,
                                    candidate_percent=percent, dll_sha256=routing_hash,
                                    input_sha256=routing_inputs['source_sha256'])
+        walk_version = helper.GetMethod('RoutingWalkTimingVersion',self.flags)
+        self.routing_status['walk_timing_interface'] = int(walk_version.Invoke(None,None)) if walk_version else 1
+        self.routing_status['building_entrances_sha256'] = getattr(runtime,'planning_building_doors_sha256',None)
         self.timing = PlanningTiming(self)
 
     def _identity(self, obj):
@@ -605,17 +608,21 @@ def worker_main(config_path):
                                                    save_clock_ticks=graph.save_clock_ticks,
                                                    planning_inputs=graph.planning_inputs,
                                                    routing_status=graph.routing_status)))
-    with stream:
-        for line in stream:
-            request = json.loads(line)
-            target = job / f'{request.pop("number")}.json'
-            try:
-                value = dict(value=commands[request.pop('operation')](**request))
-            except Exception as error:
-                value = dict(error=f'{type(error).__name__}: {error}')
-            _write_wire(target, value)
-            if graph.poisoned:
-                return
+    try:
+        with stream:
+            for line in stream:
+                request = json.loads(line)
+                target = job / f'{request.pop("number")}.json'
+                try:
+                    value = dict(value=commands[request.pop('operation')](**request))
+                except Exception as error:
+                    value = dict(error=f'{type(error).__name__}: {error}')
+                _write_wire(target, value)
+                if graph.poisoned:
+                    return
+    finally:
+        if graph.modifier is not None:
+            graph.modifier.close()
 
 
 if __name__ == '__main__':
