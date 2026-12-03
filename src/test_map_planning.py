@@ -303,12 +303,17 @@ def test_saved_transit_returns_ride_timing_without_unserialized_walk_timing():
     graph._residents = lambda origin: [(object(), 200, entry)]
     graph._resident_path = lambda citizen, mode: (None, path)
     graph._public_action = lambda *args: (object(), None)
-    graph.modifier = Obj(set_departure=lambda ticks: None, saved_arrival=lambda action, path: 360, step_times=(
+    scoring_inputs=[]
+    def saved_arrival(action,path,**context):
+        scoring_inputs.append(context)
+        return 360
+    graph.modifier = Obj(set_departure=lambda ticks: None, saved_arrival=saved_arrival, step_times=(
         dict(travel_time_ticks=20, departure_ticks=100, arrival_ticks=120),
         dict(travel_time_ticks=180, departure_ticks=140, arrival_ticks=320, waiting_time_ticks=20),
         dict(travel_time_ticks=40, departure_ticks=320, arrival_ticks=360),
     ))
     data = graph.resident(**entry)
+    assert scoring_inputs==[dict(origin=100,destination=200,citizen=3)]
     access, ride, egress = data['steps']
     assert data['departure_ticks'] == 100
     assert 'travel_time_ticks' not in data and 'arrival_ticks' not in data

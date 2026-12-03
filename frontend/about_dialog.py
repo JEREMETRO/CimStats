@@ -11,7 +11,7 @@ from qfluentwidgets import PushButton, MessageBoxBase
 from shiboken6 import isValid
 
 from app_metadata import (application_metadata, project_license_path,
-                          third_party_notices_path, MODIFIER_ROUTING_VERSION)
+                          third_party_notices_path, MODIFIER_ROUTING_VERSION, MODIFIER_ROUTING_FLAVOR)
 from stats_typography import apply_emphasis_font
 from stats_motion import SurfaceMotion, animations_enabled
 from stats_tokens import TEXT_PRIMARY, TEXT_SECONDARY
@@ -182,7 +182,7 @@ class AboutDialog(_CompactDialog):
             lines.addWidget(label)
         identity.addLayout(lines, 1)
         layout.addLayout(identity)
-        modifier = QLabel(f'采用CIM2 Modifier v{MODIFIER_ROUTING_VERSION} 算路接口', self.content)
+        modifier = QLabel(f'采用CIM2 Modifier v{MODIFIER_ROUTING_VERSION} {MODIFIER_ROUTING_FLAVOR} 算路接口', self.content)
         modifier.setStyleSheet(f'color: {TEXT_SECONDARY};')
         modifier.setWordWrap(True)
         apply_emphasis_font(modifier, 14, QFont.Weight.Normal)

@@ -297,6 +297,12 @@ Segment.GetConnectionLengthTo(i)   = m_cLenTo[i]（数组为空则为 0）
 
 ## 7. 对现有解析器的建议
 
+### 首末接驳接口
+
+解析模式与模拟模式共用 `create_modifier_transit`，依据实际加载内核的 `RoutingAccessTimingVersion` 协商调用。V3 使用同一请求、建筑及道路代次生成首末步行事件和轨迹；首末接驳不再另行搜索道路来覆盖原生距离或用时。固定点距离与轨迹坐标只除以 1024 一次。建筑的地图关联仅在缺失时恢复，已属于其他地图的对象必须拒绝。
+
+保存路径评分需传入原始起终点建筑和居民 ID；这是当前输入下的预测，不当作已保存的历史步行。准备中、过期、失败及视图缺少节点保留各自状态，不能一律转换为不可达。测距种子使用原生约定的独立常数 1337，不等同于居民后续行走随机流。解析版 0.3.2 内置 V3 首末步行修复内核。若实际游戏也需采用相同计时，须使用配套的 Modifier 0.3.2 首末步行修复补丁；旧 Modifier 0.3.2 的 V2 内核不具有该能力。实际接口按 getter 识别，不能只依据版本文字。
+
 现有存档解析应把以下字段作为运行时验证输出，而不是自行拟合：
 
 `LineData.m_estimatedDuration`、`LineData.m_lineLength`、`LineData.m_vehiclesNeededTop`、`TransportPathSegment.m_cLenFrom`、`TransportPathSegment.m_cLenTo`、`Segment.m_quality`、`Segment.m_cost`、`Segment.m_groupObject`。

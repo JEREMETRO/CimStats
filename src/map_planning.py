@@ -159,8 +159,9 @@ def _routing_assembly(service, configured=None):
     bundled = service.runtime_data / 'Assembly-CSharp.modifier-routing.dll'
     installed = _planning_input_assembly(service, bundled)
     if installed != bundled and installed.is_file():
-        from map_planning_inputs import read_choice_interface
-        if read_choice_interface(installed) == 1:
+        from map_planning_inputs import read_routing_interfaces
+        interfaces=read_routing_interfaces(installed)
+        if interfaces['choice']==1 and interfaces['access']==3:
             return installed
     return bundled
 

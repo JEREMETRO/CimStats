@@ -162,20 +162,29 @@ def read_routing_service(path):
             pe.close()
 
 
-def read_choice_interface(path):
-    """Identify an installed routing API without executing the game assembly."""
+def read_routing_interfaces(path):
+    """Identify installed APIs once, without executing the game assembly."""
     pe = None
     try:
         pe = dnfile.dnPE(data=Path(path).read_bytes(), clr_lazy_load=True)
         helper = next((row for row in pe.net.mdtables.TypeDef
                        if str(row.TypeName) == 'CIM2ArrivalMargin'), None)
-        if helper is None or not any(str(row.row.Name) == 'RoutingChoiceVersion' for row in helper.MethodList):
-            return 0
-        code = [instruction for instruction in _instructions(pe, helper, 'RoutingChoiceVersion')
-                if instruction.mnemonic != 'nop']
-        if len(code) != 2 or code[1].mnemonic != 'ret' or (version := _int_constant(code[0])) is None:
-            raise ValueError('Unsupported routing choice version getter')
-        return version
+        versions={'choice':0,'access':0}
+        if helper is None:
+            return versions
+        names={str(row.row.Name) for row in helper.MethodList}
+        for key,name in (('choice','RoutingChoiceVersion'),('access','RoutingAccessTimingVersion')):
+            if name not in names:
+                continue
+            code=[instruction for instruction in _instructions(pe,helper,name) if instruction.mnemonic!='nop']
+            if len(code)!=2 or code[1].mnemonic!='ret' or (version:=_int_constant(code[0])) is None:
+                raise ValueError('Unsupported routing version getter')
+            versions[key]=version
+        return versions
     finally:
         if pe is not None:
             pe.close()
+
+
+def read_choice_interface(path):
+    return read_routing_interfaces(path)['choice']

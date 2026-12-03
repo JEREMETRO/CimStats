@@ -3,6 +3,22 @@ import pytest
 from map_planning_walk import delivered_events,OfflineWalkTiming
 
 
+@pytest.mark.parametrize('version',[None,3,4])
+def test_transit_factory_negotiates_the_actual_loaded_kernel(monkeypatch,version):
+    import map_planning_modifier as base
+    import map_planning_modifier_v3 as access
+    getter=None if version is None else Obj(Invoke=lambda *_:version)
+    helper=Obj(GetMethod=lambda *_:getter)
+    graph=Obj(e=Obj(ASM=Obj(GetType=lambda *_:helper)),flags=0)
+    monkeypatch.setattr(base,'ModifierTransit',lambda *_:'v2')
+    monkeypatch.setattr(access,'ModifierTransitV3',lambda *_:'v3')
+    if version==4:
+        with pytest.raises(ValueError,match='Unsupported'):
+            base.create_modifier_transit(graph,None)
+    else:
+        assert base.create_modifier_transit(graph,None)==('v3' if version==3 else 'v2')
+
+
 def test_native_delivered_clock_and_transfer_distance_remain_authoritative():
     rows = ((1,100,100,120,130,200),(0,0,200,200,200,270),
             (1,1_536_000,270,360,380,450),(-1,40,450,460,460,460))
@@ -22,33 +38,6 @@ def test_inconsistent_native_event_is_reported_as_failure():
         delivered_events(rows,((1,0),),100,(100,30),1,10,1,0)
 
 
-@pytest.mark.parametrize('status',[0,2,3,5])
-def test_unready_stale_or_failed_inspection_does_not_become_unreachable(status):
-    from map_planning_modifier import ModifierTransit
-    transit = ModifierTransit.__new__(ModifierTransit)
-    transit.S = Obj(Int32=int)
-    transit.args = lambda *values: values
-    transit.walk = Obj(prepare=lambda:object())
-    transit._invoke = lambda *_:0
-    transit.methods = {'InspectTimedChoicesV2':Obj(Invoke=lambda *_:status)}
-    with pytest.raises(ValueError,match=f'status {status}'):
-        transit._inspect_v2(object(),180,30,10,5)
-
-
-@pytest.mark.parametrize('status',[0,2,3,5])
-def test_saved_path_runtime_failure_does_not_become_an_empty_route(status):
-    from map_planning_modifier import ModifierTransit
-    transit = ModifierTransit.__new__(ModifierTransit)
-    transit.S = Obj(Int32=int,Int64=int)
-    transit.args = lambda *values: values
-    transit.clock = Obj(Ticks=100)
-    transit.graph = Obj(routing_service=(True,180,30))
-    transit.walk = Obj(prepare=lambda:object())
-    transit.methods = {'ScoreTimedPathV2':Obj(Invoke=lambda *_:status)}
-    with pytest.raises(ValueError,match=f'status {status}'):
-        transit.saved_arrival(object(),object())
-
-
 def test_transfer_geometry_keeps_the_native_physical_distance():
     from map_model import MapSnapshot
     from map_planning_geometry import PlanningGeometry
@@ -57,6 +46,32 @@ def test_transfer_geometry_keeps_the_native_physical_distance():
     row = dict(steps=[dict(kind='walk',road={},distance_km=1.5,distance_authoritative=True)])
     geometry._transit(row)
     assert row['steps'][0]['distance_km'] == row['walk_distance_km'] == 1.5
+
+
+def test_v3_geometry_uses_measured_trace_once_and_rejects_foreign_world():
+    from map_model import MapSnapshot
+    from map_planning_geometry import PlanningGeometry
+    from map_planning_modifier_v3 import ModifierTransitV3
+    geometry=PlanningGeometry(MapSnapshot())
+    geometry._road_paths=lambda *_:pytest.fail('A V3 trace must not be independently rerouted')
+    row=dict(steps=[dict(kind='walk',road={},native_walk_trace_fixed=((1024,0,2048),(2048,0,2048)),
+                         distance_km=.001,distance_authoritative=True,travel_time_ticks=123)])
+    geometry.apply(row)
+    geometry.apply(row)
+    assert row['walk_paths']==[((1.,0.,2.),(2.,0.,2.))]
+    assert row['walk_distance_km']==.001 and row['steps'][0]['travel_time_ticks']==123
+    world=object();foreign=object();one=Obj(world=None);two=Obj(world=foreign)
+    modifier=ModifierTransitV3.__new__(ModifierTransitV3)
+    modifier.graph=Obj(game=world)
+    modifier.S=Obj(Object=Obj(ReferenceEquals=lambda a,b:a is b))
+    modifier.field=lambda obj,_:obj.world
+    modifier.put=lambda obj,_,value:setattr(obj,'world',value)
+    with pytest.raises(ValueError,match='different world'):
+        modifier._own_buildings(one,two)
+    assert one.world is None and two.world is foreign
+    two.world=None
+    modifier._own_buildings(one,two)
+    assert one.world is two.world is world
 
 
 def test_offline_preparation_executes_each_ticket_once_and_reuses_ready_handle():
@@ -81,3 +96,50 @@ def test_offline_preparation_executes_each_ticket_once_and_reuses_ready_handle()
     walk.close()
     walk.close()
     assert ended == [handle]
+
+
+def test_private_access_v3_preserves_native_status_trace_and_scoped_lifetime():
+    from map_planning_access_v3 import OfflineAccessTiming
+    shared,access,action,origin,destination,layer,ticket=(object() for _ in range(7))
+    calls=[];points=[Obj(x=1024,y=2048,z=3072)];tickets=[ticket];statuses=iter((0,1))
+    def walk_call(name,*args):
+        calls.append((name,args))
+        if name=='BeginOfflineAccessWalk':return access
+        if name=='StepOfflineAccessWalk':return next(statuses)
+        if name=='TakeOfflineWalkAction':return tickets.pop() if tickets else None
+    def trace(_owner,args):
+        assert args[:3]==[access,True,action]
+        args[3:]=[4_126_720,points]
+        return 1
+    def inspect(_owner,args):
+        assert args[:7]==[shared,access,action,0,180,30,5]
+        args[7:]=[(1,),(2,),(3,),(4,),(5,)]
+        return 2  # Retirement is not an empty candidate pool.
+    def score(_owner,args):
+        assert args[:7]==[shared,access,action,(),123,180,30]
+        args[7:]=[(),(10,20)]
+        return 4  # The stored path's node is absent from this view.
+    methods={name:Obj() for name in OfflineAccessTiming.WALK_METHODS}
+    methods['GetAccessWalkTrace']=Obj(Invoke=trace)
+    choices={'RoutingAccessTimingVersion':Obj(Invoke=lambda *_:3),
+             'InspectTimedChoicesV3':Obj(Invoke=inspect),'ScoreTimedPathV3':Obj(Invoke=score)}
+    graph=Obj(S=Obj(Int32=int,UInt32=int,Int64=int,UInt64=int,Boolean=bool),_args=lambda *a:list(a),
+              execute=Obj(Invoke=lambda ticket,args:calls.append(('execute',(ticket,args[0])))))
+    walk=Obj(methods=methods,call=walk_call,prepare=lambda:shared,layer=layer)
+    binding=OfflineAccessTiming(graph,walk,choices)
+    with binding.prepare(action,origin,destination,7):
+        assert calls[0][1]==(shared,action,origin,destination,7,1337)
+        assert binding.inspect(action,0,180,30)==(2,((1,),(2,),(3,),(4,),(5,)))
+        assert binding.score(action,(),123,180,30)==(4,(),(10,20))
+        copied=binding.trace(True,action)
+    points[0].x=0
+    assert copied.status==1 and copied.fixed_length==4_126_720
+    assert copied.points_fixed==((1024,2048,3072),)
+    assert ('execute',(ticket,layer)) in calls
+    assert calls[-1]==('EndOfflineAccessWalk',(access,))
+    assert binding.handle is None and binding.walk_handle is None
+    with pytest.raises(InterruptedError):
+        binding.prepare(action,origin,destination,7,cancelled=lambda:True)
+    assert calls[-1]==('EndOfflineAccessWalk',(access,)) and binding.handle is None
+    with pytest.raises(ValueError,match='v3 is unavailable'):
+        OfflineAccessTiming(graph,walk,{})

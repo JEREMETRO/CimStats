@@ -199,6 +199,10 @@ class PlanningGeometry:
                 terminal = self._direction_stop(step)
                 step['direction_stop_id'] = terminal
                 step['direction_stop_name'] = native_stop_names.get(terminal) or self.passenger_stop_names.get(terminal)
+            elif 'native_walk_trace_fixed' in step:
+                trace = tuple(tuple(value/1024 for value in point) for point in step['native_walk_trace_fixed'])
+                pieces = (trace,) if trace else ()
+                distance = step['distance_km']
             elif step.get('road') is not None:
                 pieces, known = self._road_paths(step['road'])
                 distance = (step['distance_km'] if step.get('distance_authoritative')

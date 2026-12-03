@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from map_native_coverage import NativeCoverageQuery
 from map_planning import _write_wire
-from map_planning_modifier import ModifierTransit
+from map_planning_modifier import create_modifier_transit
 from map_planning_names import planning_stop_name
 from map_planning_runtime import NativeGraph, load_runtime
 from map_planning_timing import PlanningTiming, walk_signal_units
@@ -110,6 +110,8 @@ class PlanningGraph(NativeGraph):
                                    input_sha256=routing_inputs['source_sha256'])
         walk_version = helper.GetMethod('RoutingWalkTimingVersion',self.flags)
         self.routing_status['walk_timing_interface'] = int(walk_version.Invoke(None,None)) if walk_version else 1
+        access_version = helper.GetMethod('RoutingAccessTimingVersion',self.flags)
+        self.routing_status['access_timing_interface'] = int(access_version.Invoke(None,None)) if access_version else None
         self.routing_status['building_entrances_sha256'] = getattr(runtime,'planning_building_doors_sha256',None)
         self.timing = PlanningTiming(self)
 
@@ -372,12 +374,20 @@ class PlanningGraph(NativeGraph):
         runs = tuple(_ride_runs(legs))
         steps = []
         stop_names = {}
+        def append_walk(start,end,start_kind,end_kind):
+            timing = step_times[len(steps)] if step_times else {}
+            if 'native_walk_trace_fixed' in timing:
+                # V3 supplies the exact trajectory used by its native clock.
+                # Do not run a second road query with a different seed/anchor.
+                steps.append(dict(kind='walk',**self._step_endpoints(start,end,start_kind,end_kind)))
+            else:
+                steps.append(self._walk_step(start,end,start_kind,end_kind,citizen,seed))
         start, start_kind = origin, 'building'
         for run in runs:
             first, last = run[0], run[-1]
             line_names=self._line_names(first.line_id, first.line)
             stop_names.update(line_names)
-            steps.append(self._walk_step(start, first.board, start_kind, 'stop', citizen, seed))
+            append_walk(start,first.board,start_kind,'stop')
             endpoints = self._step_endpoints(first.board, last.alight, 'stop', 'stop')
             board_stop_id=self._passenger_stop(first.board)[0]
             arrivals=[self._passenger_stop(leg.alight) for leg in run]
@@ -390,7 +400,7 @@ class PlanningGraph(NativeGraph):
                               passed_stop_names=passed, station_count=station_count,
                               transit=[leg.reference for leg in run], **endpoints))
             start, start_kind = last.alight, 'stop'
-        steps.append(self._walk_step(start, destination, start_kind, 'building', citizen, seed))
+        append_walk(start,destination,start_kind,'building')
         if step_times:
             if len(step_times) != len(steps):
                 raise ValueError('Native transit timing and itinerary steps differ')
@@ -420,7 +430,7 @@ class PlanningGraph(NativeGraph):
         if action is None:
             return (), reason
         if self.modifier is None:
-            self.modifier = ModifierTransit(self, self.coverage.manager)
+            self.modifier = create_modifier_transit(self, self.coverage.manager)
         try:
             self.modifier.set_departure(departure_ticks)
             candidates = self.modifier.search_candidates(action, origin, destination, citizen, group, limit=5)
@@ -543,9 +553,10 @@ class PlanningGraph(NativeGraph):
                     action, reason = self._public_action(origin, destination, entry['group'], 0)
                     if action is not None:
                         if self.modifier is None:
-                            self.modifier = ModifierTransit(self, self.coverage.manager)
+                            self.modifier = create_modifier_transit(self, self.coverage.manager)
                         self.modifier.set_departure(departure)
-                        arrival = self.modifier.saved_arrival(action, path)
+                        arrival = self.modifier.saved_arrival(action,path,origin=origin,destination=destination,
+                                                              citizen=entry['citizen_id'])
                         if arrival is not None:
                             step_times = self.modifier.step_times
                 return dict(mode=mode, status='ok', reason='saved_route', distance_scope='ride',

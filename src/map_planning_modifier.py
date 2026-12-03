@@ -10,6 +10,17 @@ def _step_time(departure, arrival, waiting=0):
                 travel_time_ticks=arrival - departure, waiting_time_ticks=waiting)
 
 
+def create_modifier_transit(graph,transport):
+    helper=graph.e.ASM.GetType('CIM2ArrivalMargin')
+    getter=helper.GetMethod('RoutingAccessTimingVersion',graph.flags) if helper is not None else None
+    if getter is not None:
+        if int(getter.Invoke(None,None))!=3:
+            raise ValueError('Unsupported Modifier access timing interface')
+        from map_planning_modifier_v3 import ModifierTransitV3
+        return ModifierTransitV3(graph,transport)
+    return ModifierTransit(graph,transport)
+
+
 class ModifierTransit:
     def __init__(self, graph, transport):
         self.graph = graph
@@ -173,7 +184,7 @@ class ModifierTransit:
         self.put(queued, 'm_next', None)
         graph.execute.Invoke(action, self.args(graph.layer))
 
-    def saved_arrival(self, action, path):
+    def saved_arrival(self, action, path, *, origin=None, destination=None, citizen=0):
         """Score the stored path; cancel its request without searching a new path."""
         self.arrival_ticks = None
         self.step_times = ()
@@ -262,7 +273,6 @@ class ModifierTransit:
             self.put(action, 'CIM2_TransitTaste', S.Int32(taste))
 
     def _inspect_v2(self,action,gap,buffer,percent,limit):
-        from map_planning_walk import delivered_events
         S = self.S
         handle = self.walk.prepare()
         args = self.args(handle,action,S.Int32(self._invoke('CorrectedMaxLines')),S.Int32(gap),
@@ -271,6 +281,11 @@ class ModifierTransit:
         if status != 1:
             raise ValueError(f'Modifier delivered choice inspection failed with status {status}')
         sampled,delivered,metrics,events,scores = (args[i] for i in range(6,11))
+        return self._decode_delivered_choices(action,percent,limit,sampled,delivered,metrics,events,scores)
+
+    def _decode_delivered_choices(self,action,percent,limit,sampled,delivered,metrics,events,scores,*,decorate=None):
+        from map_planning_walk import delivered_events
+        S = self.S
         count = len(delivered)
         if count>limit or any(len(rows)!=count for rows in (sampled,metrics,events,scores)):
             raise ValueError('Invalid Modifier v2 choice inspection result')
@@ -287,6 +302,8 @@ class ModifierTransit:
             fare_groups = 1+sum(not S.Object.ReferenceEquals(a,b) for a,b in zip(groups,groups[1:]))
             steps,actual,arrival = delivered_events(rows,key,int(self.clock.Ticks),score,
                                                     fare_groups,penalty,units,taste)
+            if decorate is not None:
+                decorate(path,steps)
             choices.append((key,TransitAlternative(path,int(score[0]),arrival,None,
                 before['pool_probability'],None,0,steps,choice_version=1,candidate_percent=percent,
                 geometry_adjusted=before['path']!=key,sampled_metrics=(before,),delivered_metrics=actual)))
