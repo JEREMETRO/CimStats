@@ -23,7 +23,9 @@ $env:CIM2_BUILD_PROBE_PATH = Join-Path $PWD 'data/Assembly-CSharp.probe.dll'
 
 构建环境须安装开发依赖中的 Zig，或设置 `CIMSTATS_ZIG` 指向同版本编译器。构建规格会从冻结的 C 源码生成地图提交组件并将 DLL 纳入包体；不得复用来源不明的旧组件。编译器及其缓存留在构建环境中。
 
-需要保留源码快照和完整核验记录的本地验收包使用以下流程，源码整合与测试完成后冻结，再构建唯一目录，保留已有产物：
+每次构建前将对应源码、必要文档和测试提交到当前分支，从该提交冻结并构建到新的产物目录。构建记录保存完整提交号、应用版本和产物 SHA-256。修复后重新构建，先提交修复。
+
+本地验收使用以下流程。独立安装 Zig 时，在同一 PowerShell 会话先将 `CIMSTATS_ZIG` 指到该编译器的可执行文件。
 
 ```powershell
 python tools/candidate_package.py freeze --output docs/preflight/local-review.json
