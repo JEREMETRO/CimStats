@@ -91,10 +91,14 @@ def display_minute_ticks(value):
     return None if value is None else (value + MINUTE_TICKS // 2) // MINUTE_TICKS * MINUTE_TICKS
 
 
-def _departure_labels(tick, next_day, display_tick=display_minute_ticks):
+def _departure_labels(tick, next_day, display_tick=display_minute_ticks, *, all_day=False):
     if tick is None:
         return '—', '—'
-    day, clock = divmod(display_tick(tick), DAY_TICKS)
+    rounded = display_tick(tick)
+    if all_day:
+        clock = _clock_label(min(rounded, DAY_TICKS - 1))
+        return clock, clock
+    day, clock = divmod(rounded, DAY_TICKS)
     time = _clock_label(clock)
     return time, ('次日' if next_day or day else '') + time
 
@@ -213,9 +217,10 @@ def prepare_schedule(entries, period_rules=None, *, display_tick=None) -> dict:
     if all_day and not explicit_day:
         normalized = calendar
         valid = calendar
+    if all_day:
         for tick, row in normalized:
-            _, displayed = _departure_labels(tick, False, display_tick)
-            row.update(next_day=False, display_time=displayed, operating_seconds=row['clock_seconds'])
+            clock, displayed = _departure_labels(tick, False, display_tick, all_day=True)
+            row.update(time=clock, next_day=False, display_time=displayed, operating_seconds=row['clock_seconds'])
     gaps = [gap for _, gap in pairs if gap < STOP_GAP_TICKS] if complete else []
     average = _mean_minutes(gaps)
     segments = []
@@ -333,7 +338,8 @@ def rounded_schedule_presentation(summary):
     changed = False
     for row in summary['entries']:
         tick = departure_tick(row)
-        time, display = _departure_labels(tick % DAY_TICKS if tick is not None else None, row.get('next_day'))
+        time, display = _departure_labels(tick % DAY_TICKS if tick is not None else None, row.get('next_day'),
+                                          all_day=bool(summary.get('all_day')))
         if time != row.get('time') or display != row.get('display_time'):
             row = dict(row, time=time, display_time=display)
             changed = True

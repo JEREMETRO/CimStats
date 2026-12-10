@@ -173,7 +173,7 @@ def route_operates(session, route_id, start: datetime, end: datetime | None = No
     return True if any(r is True for r in results) else None
 
 
-_QUERY_DAYS = {'周一至周四': (1,2,3,4), '周一': (1,), '周二': (2,),
+_QUERY_DAYS = {'周一至周四': (1,2,3,4), '周二至周四': (2,3,4), '周一': (1,), '周二': (2,),
                '周三': (3,), '周四': (4,), '周五': (5,), '周六': (6,), '周日': (0,)}
 
 

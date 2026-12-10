@@ -19,7 +19,8 @@ COMPANY_NAMES = {
     "826272703's Company": "六进公交",
     "jeremylin2005's Company": "八连交通集团",
 }
-from line_schedule import (WEEKDAY_MASK, optional_integer, period_rules_for_day, period_rules_for_group,
+from line_schedule import (DAY_TICKS, WEEKDAY_MASK, departure_tick, optional_integer,
+                           period_rules_for_day, period_rules_for_group,
                            prepare_schedule, running_day_mask, weekly_vehicle_average)
 _CSV_MODES = ["公交", "单轨列车", "地铁", "无轨电车", "有轨电车", "水上巴士"]
 MODES = [display_mode(mode) for mode in _CSV_MODES]
@@ -158,6 +159,40 @@ def _line_metrics(row, departures, day_bit, map_km):
     }
 
 
+def _all_day_monday_split(daily):
+    def spills(row):
+        tick = departure_tick(row)
+        return tick is not None and DAY_TICKS <= tick < 2 * DAY_TICKS
+
+    if not any(spills(row) and not row.get("native_operating_day") for row in daily["周日"]):
+        return None
+    if any(row.get("native_operating_day") for entries in daily.values() for row in entries):
+        return None
+    names = list(daily)
+    natural = {
+        day: ([row for row in daily[day] if not spills(row)] +
+              [row for row in daily[names[i - 1]] if spills(row)])
+        for i, day in enumerate(names)
+    }
+    prepared = {day: prepare_schedule(natural[day], period_rules_for_group(day)) for day in names}
+    weekdays = [prepared[day] for day in names[:4]]
+    if not all(schedule["all_day"] for schedule in weekdays):
+        return None
+
+    def signature(schedule):
+        return sorted((departure_tick(row) % DAY_TICKS, row["vehicle_code"],
+                       str(row.get("方向", "")), str(row.get("时刻表原始字段", {}).get("列车配置", "")))
+                      for row in schedule["entries"])
+
+    monday, tuesday, wednesday, thursday = map(signature, weekdays)
+    if tuesday != wednesday or tuesday != thursday or monday == tuesday:
+        return None
+    groups = {"周一": prepared["周一"], "周二至周四": prepared["周二"]}
+    for day in names[4:]:
+        groups[day] = prepared[day] if prepared[day]["all_day"] else prepare_schedule(daily[day], period_rules_for_group(day))
+    return groups
+
+
 def _schedule_groups(departures):
     """Collapse Monday–Thursday only when the complete departures match."""
     daily = {day: [] for day, _ in DAY_BITS}
@@ -197,6 +232,10 @@ def _schedule_groups(departures):
             day_groups.append(label)
             groups[label] = entries
     schedules = {day: prepare_schedule(entries, period_rules_for_group(day)) for day, entries in groups.items()}
+    split = _all_day_monday_split(daily)
+    if split is not None:
+        day_groups = list(split) + [day for day in day_groups if day in ("未启用", "运行日未知")]
+        schedules.update(split)
     groups = {day: schedule["entries"] for day, schedule in schedules.items()}
     return day_groups, groups, schedules
 

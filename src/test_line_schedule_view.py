@@ -797,3 +797,20 @@ def test_weekend_group_recomputes_old_cache_and_reflows_periods(panel, qt_applic
     qt_application.processEvents()
     assert all(not host.isHidden() for host in panel._summary_tiles.values())
     assert panel.summary_labels['morning_peak'].text() == '早高峰平均间隔'
+
+def test_all_day_sunday_rollover_has_five_slider_positions(panel):
+    from line_schedule import DAY_TICKS, MINUTE_TICKS
+    from report_model import _schedule_groups
+
+    regular = [dict(运行日掩码=127, 发班_tick=(hour * 60 + 30) * MINUTE_TICKS)
+               for hour in range(24)]
+    spill = dict(运行日掩码=1, 发班_tick=DAY_TICKS + 10 * MINUTE_TICKS)
+    days, rows, schedules = _schedule_groups(regular + [spill])
+    panel.set_line({'显示日组': days, '班次': rows, '时刻表': schedules})
+    assert panel.day_groups == ('周一', '周二至周四', '周五', '周六', '周日')
+    assert tuple(panel.group_buttons) == panel.day_groups
+    assert panel.summary['entries'][0]['display_time'] == '00:10'
+    QTest.mouseClick(panel.group_buttons['周二至周四'], Qt.MouseButton.LeftButton)
+    assert panel.current_group == '周二至周四'
+    assert panel.summary['entries'][0]['display_time'] == '00:30'
+    assert panel.summary_values['service'].text() == '00:00-24:00'

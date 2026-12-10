@@ -547,3 +547,45 @@ def test_unknown_days_are_not_hidden_as_inactive(tmp_path, monkeypatch):
     line = session_fixture(tmp_path, monkeypatch, departures=[{'发班时间': '00:00'}])['lines'][0]
     assert line['显示日组'] == ['运行日未知']
     assert not line['班次数据完整']
+
+def test_sunday_departures_after_midnight_split_all_day_monday_slider():
+    from line_schedule import DAY_TICKS, MINUTE_TICKS
+    from report_model import _schedule_groups
+
+    weekday = [dict(运行日掩码=30, 发班_tick=(hour * 60 + 30) * MINUTE_TICKS)
+               for hour in range(24)]
+    weekend = [dict(运行日掩码=97, 发班_tick=(hour * 60 + 30) * MINUTE_TICKS)
+               for hour in range(24)]
+    after_midnight = dict(运行日掩码=1, 发班_tick=DAY_TICKS + 10 * MINUTE_TICKS)
+    days, _, schedules = _schedule_groups(weekday + weekend + [after_midnight])
+
+    assert days == ['周一', '周二至周四', '周五', '周六', '周日']
+    monday, other, sunday = (schedules[day] for day in ('周一', '周二至周四', '周日'))
+    assert monday['count'] == 25
+    assert monday['entries'][0]['display_time'] == '00:10'
+    assert monday['entries'][0]['运行日掩码'] == 1
+    assert other['count'] == sunday['count'] == 24
+    assert monday['first'] == '00:00' and monday['last'] == '24:00'
+    assert monday['entries'][-1]['display_time'] == '23:30'
+    assert _schedule_groups(weekday + weekend)[0] == ['周一至周四', '周五', '周六', '周日']
+
+
+def test_non_all_day_sunday_spill_remains_sunday_next_day_last():
+    from line_schedule import DAY_TICKS, MINUTE_TICKS
+    from report_model import _schedule_groups
+
+    rows = [dict(运行日掩码=1, 发班_tick=23 * 60 * MINUTE_TICKS),
+            dict(运行日掩码=1, 发班_tick=DAY_TICKS + 20 * MINUTE_TICKS)]
+    days, _, schedules = _schedule_groups(rows)
+    assert days == ['周一至周四', '周五', '周六', '周日']
+    assert schedules['周日']['last'] == '次日00:20'
+
+
+def test_all_day_final_departure_rounding_stays_before_midnight():
+    entries = [entry(f'{hour:02}:00') for hour in range(24)] + [entry('23:59:48')]
+    result = prepare(entries)
+    assert result['all_day']
+    assert result['last'] == '24:00'
+    assert result['entries'][-1]['display_time'] == '23:59'
+    from line_schedule import rounded_schedule_presentation
+    assert rounded_schedule_presentation(result)['entries'][-1]['display_time'] == '23:59'
