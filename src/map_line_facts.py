@@ -30,7 +30,7 @@ def _nonnegative(value):
 
 
 def line_facts(session, route_id) -> LineFacts:
-    """Use recomputed full-line duration and native today counter, never halve.
+    """Use saved full-line duration and native today counter.
 
     Count the full simulated calendar day's scheduled rows, including previous
     template-day departures saved beyond midnight. A saved zero stays zero.
@@ -41,7 +41,10 @@ def line_facts(session, route_id) -> LineFacts:
         day = None
     line = session_line(session, route_id)
     raw = line.get('原始字段', {}) if line else {}
-    duration = _nonnegative(raw.get('单程时间_tick'))
+    if '原生全程时间_tick' in raw:
+        duration = _nonnegative(raw['原生全程时间_tick']) or None
+    else:
+        duration = _nonnegative(raw.get('单程时间_tick'))
     passengers = _nonnegative(raw.get('客流_今日'))
     rows = session_departures(line)
     count = 0 if day is not None and rows is not None else None

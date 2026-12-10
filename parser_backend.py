@@ -50,6 +50,9 @@ def main() -> int:
         os.environ["CIM2_MANAGED_ROOT"] = str(root / "game_runtime" / "Managed")
     else:
         os.environ.setdefault("CIM2_MANAGED_ROOT", str(root / "game_runtime" / "Managed"))
+    if sys.argv[2] == "--native-line-facts":
+        run_script(src / "extract_runtime_data.py", [save, "--native-line-facts"])
+        return 0
     run_script(src / "extract_runtime_data.py", [save])
     run_script(src / "build_line_workbook.py", [tag])
     run_script(src / "build_company_workbook.py", [tag])

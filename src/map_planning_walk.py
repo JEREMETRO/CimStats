@@ -44,7 +44,7 @@ class OfflineWalkTiming:
             self.call('EndOfflineWalkTiming',handle)
 
 
-def delivered_events(events,path_keys,departure,scores,fare_groups,penalty,units,taste):
+def delivered_events(events,path_keys,departure,scores,fare_groups,penalty,units,taste,*,allow_terminal_completion=False):
     """Use native delivered events directly, without rebuilding their clocks."""
     rows = tuple(tuple(map(int,row)) for row in events)
     if len(rows) != len(path_keys)+1 or any(len(row) != 6 for row in rows):
@@ -80,12 +80,17 @@ def delivered_events(events,path_keys,departure,scores,fare_groups,penalty,units
         current.update(arrival_ticks=alight,travel_time_ticks=alight-current['departure_ticks'])
         clock = alight
     flag,distance,start,ready,board,alight = rows[-1]
-    if (flag != -1 or distance<0 or start != clock or not start<=ready or ready!=board or board!=alight
-            or current is None):
+    terminal_completion = allow_terminal_completion and flag == -2 and distance == -1 and start == ready
+    physical_egress = flag == -1 and distance >= 0
+    if (not (terminal_completion or physical_egress) or start != clock or not start<=ready
+            or ready!=board or board!=alight or current is None):
         raise ValueError('Invalid Modifier delivered egress event')
     steps.append(current)
-    steps.append(dict(departure_ticks=start,arrival_ticks=ready,travel_time_ticks=ready-start,
-                      native_walk_fixed=distance))
+    if terminal_completion:
+        steps.append(dict(departure_ticks=start,arrival_ticks=ready,native_terminal_completion=True))
+    else:
+        steps.append(dict(departure_ticks=start,arrival_ticks=ready,travel_time_ticks=ready-start,
+                          native_walk_fixed=distance))
     walking += ready-start
     door = ready-departure
     if ride+walking+waiting != door:

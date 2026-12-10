@@ -1458,20 +1458,23 @@ class MapCanvas(_MapDrawing, QWidget):
         if self._open_routes_job is not None:self._open_routes_job.cancel()
         self._open_routes_job=self._open_routes=None
 
-    def prepare_static_gpu_base(self,snapshot,colors):
-        """Read the exact default base while detached source metadata is restored."""
+    def prepare_static_gpu_base(self,snapshot,*,cache_only=True):
+        """Prepare the default base before the rest of the save is attached."""
         if self._index_closed or self._vector_viewport is None or self._vector_gl_failed:return
         if self._static_gpu_job is not None or self._static_gpu_base is not None:return
+        from map_query import MapQuery
+        _,colors=MapQuery(snapshot)._buildings_for(None,False)
         options=dict(self.options,roads=True,buildings=True,road_levels=None,building_classes=None,
                      building_uses=None,building_colors=colors)
         signature=_gpu_base_key(snapshot,options)
         binding,path=_base_binding(snapshot,options,signature,self._runtime_scene_cache,None)
-        if path is None or not path.is_file():return
+        if cache_only and (path is None or not path.is_file()):return
         surface=_FrameSurface(self)
         surface.snapshot=replace(snapshot,routes=(),stops=())
         surface.options={key:_copy_frame_option(value) for key,value in options.items()}
         surface._gpu_base_signature=signature
-        job=_BaseJob(surface,binding,path,True,self._scene_variants.resource_sizes(),allow_build=False)
+        job=_BaseJob(surface,binding,path,path is not None,self._scene_variants.resource_sizes(),
+                     allow_build=not cache_only)
         self._static_gpu_job=job
         job.signals.completed.connect(self._static_gpu_ready)
         job.signals.failed.connect(self._static_gpu_failed)

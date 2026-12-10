@@ -128,7 +128,8 @@ class _ItineraryDelegate(ListItemDelegate):
             return QSize(0, int(last) + 16)
         if row.kind == 'ride' and row.timing:
             return QSize(0, 117)
-        return QSize(0, {'ride': 97, 'walk': 53, 'connection': 35, 'endpoint': 36}[row.kind])
+        return QSize(0, {'ride': 97, 'walk': 53, 'connection': 35, 'endpoint': 36,
+                         'terminal_completion': 35}[row.kind])
 
     def paint(self, painter, option, index):
         row = index.data(_ROW)
@@ -150,6 +151,9 @@ class _ItineraryDelegate(ListItemDelegate):
                                 '换乘', tokens.TEXT_SECONDARY)
         elif row.kind == 'walk':
             self._paint_walk(painter, rect, row)
+        elif row.kind == 'terminal_completion':
+            _label(painter, rect.adjusted(17, 0, 0, 0), row.text,
+                   tokens.FONT_SIZE_CAPTION, tokens.TEXT_SECONDARY)
         else:
             self._paint_ride(painter, rect, row)
         painter.restore()
@@ -252,6 +256,9 @@ class TransitItinerary(ListWidget):
                 title = f'上车 {entry.departure}，{entry.line}{direction} {count}，下车 {entry.arrival}'
                 timing = _ride_timing(entry.step)
                 self._add(_Row('ride', entry=entry, timing=timing), f'{title}，{timing}' if timing else title)
+            elif entry.step.kind == 'terminal_completion':
+                label = '下车后由游戏判定到达'
+                self._add(_Row('terminal_completion', label), label)
             else:
                 walk = _walk_title(entry)
                 title = '同站换乘' if _same_stop(entry) else f'{"换乘 " if entry.transfer else ""}{walk}'

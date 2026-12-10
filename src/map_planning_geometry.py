@@ -193,6 +193,11 @@ class PlanningGeometry:
         native_stop_names = dict(row.get('transit_stop_names', ()))
         for step in row['steps']:
             kind = step['kind']
+            if kind == 'terminal_completion':
+                step.update(paths=(),distance_km=None)
+                if row.get('distance_scope','trip')=='trip':
+                    row['distance_scope']='measured_segments'
+                continue
             if kind == 'ride':
                 pieces, step['stop_positions'], known = self._ride(step['transit'])
                 distance = _km(pieces) if known else None

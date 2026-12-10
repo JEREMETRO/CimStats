@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from cimod_timetable import export_line_directional, read_directional_timetables
 from parse_events import ProgressReporter
 from line_duration import vehicle_duration_ticks
 
@@ -675,6 +676,48 @@ def company_rows(root):
     return players, companies, vehicle_types
 
 
+def saved_directional_timetables():
+    try:
+        return read_directional_timetables(SAVE)
+    except (OSError, ValueError) as exc:
+        print(f"Cimod timetable extension: {exc}", flush=True)
+        return {}
+
+
+def saved_line_duration(line):
+    value = field(line, "m_estimatedDuration")
+    return int(value) if value is not None else None
+
+
+def export_native_line_facts():
+    """Refresh just the static native facts in a legacy analysis archive."""
+    from stats_identity import save_fingerprint
+
+    source_digest = save_fingerprint(SAVE)
+    root, _ = load_root()
+    directional_timetables = saved_directional_timetables()
+    transport = field(root, "m_transportManagerData")
+    line = field(transport, "m_firstLine")
+    rows = {}
+    while line is not None:
+        identity = int(field(line, "m_objectID") or 0)
+        if identity in rows:
+            raise ValueError("Line list contains a repeated native object ID")
+        directional = export_line_directional(directional_timetables, line, field, array_values,
+                                              can_stop_here_serialized,
+                                              same_object=System.Object.ReferenceEquals)
+        rows[identity] = {"duration_ticks": saved_line_duration(line), "directional": directional}
+        line = field(line, "m_nextLine")
+    if len(rows) != int(field(transport, "m_lineCount") or 0):
+        raise ValueError("Line inventory differs from the saved manager")
+    if save_fingerprint(SAVE) != source_digest:
+        raise ValueError("Save changed while reading native line facts")
+    output = {"schema": 1, "source_sha256": source_digest, "lines": rows}
+    EXPORT.mkdir(parents=True, exist_ok=True)
+    (EXPORT / "native-line-facts.json").write_text(
+        json.dumps(output, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
 def main():
     EXPORT.mkdir(parents=True, exist_ok=True)
     reporter = ProgressReporter()
@@ -687,7 +730,6 @@ def main():
     root, stream_position = load_root()
     reporter.finish('deserialize')
     players, company_info_rows, company_type_rows = company_rows(root)
-    frame_time_span = simulation_frame_time_span(root)
     company_by_player = {row["公司序号"]: row for row in company_info_rows}
     transport = field(root, "m_transportManagerData")
     # Count every owned vehicle in every depot, including vehicles currently
@@ -774,6 +816,8 @@ def main():
         for mode in ("公交", "单轨列车", "地铁", "无轨电车", "有轨电车", "水上巴士"):
             row[f"车辆总数_{mode}"] = known.get(mode, 0)
 
+    directional_timetables = saved_directional_timetables()
+    directional_rows = {}
     line_rows = []
     vehicle_rows = []
     timetable_rows = []
@@ -803,12 +847,19 @@ def main():
         # value, not a raw sum of RoadData lengths.  The latter omits endpoint
         # offsets and makes many multiplayer lines appear far too short.
         map_length = map_length_from_vehicle_route(line)
-        # The serialized LineData cache can be stale in multiplayer saves.
-        # Always follow the same route/timetable calculation used by the line
-        # panel; the cache remains available to the comparison/audit tools.
-        # Compute the raw map value first because rebuilding the converted
-        # metric may lazily refresh path objects through GetQuickPosition.
-        runtime_length, runtime_duration, runtime_top = recompute_runtime_line_values(line, mode, frame_time_span)
+        # The saved native duty duration also feeds the game's routing window.
+        # Capture it before asking the runtime to calculate route lengths.
+        runtime_duration = saved_line_duration(line)
+        # Rebuilding converted mileage may refresh paths through GetQuickPosition.
+        runtime_length = calculate_segment_length_sum(line) or map_length
+        runtime_top = timetable_needed_vehicles(line, runtime_duration or 0)
+        if runtime_top <= 0:
+            runtime_top = int(field(line, "m_vehiclesNeededTop") or 0)
+        directional = export_line_directional(directional_timetables, line, field, array_values,
+                                              can_stop_here_serialized,
+                                              same_object=System.Object.ReferenceEquals)
+        if directional is not None:
+            directional_rows[identity] = directional
         line_rows.append({
             "公司序号": owner_index if owner_index is not None else "", "玩家ID": owner_id,
             "公司名称": owner_name, "线路类型": mode, "线路号": number,
@@ -834,8 +885,9 @@ def main():
             # Keep the legacy key in the CSV for older audit scripts; the
             # workbook presents the explicit “地图里程/折算里程” names.
             "线路长度": runtime_length,
-            "单程时间_tick": runtime_duration,
-            "单程时间": duration_text(runtime_duration),
+            "原生全程时间_tick": runtime_duration,
+            "单程时间_tick": runtime_duration if runtime_duration is not None and runtime_duration > 0 else "",
+            "单程时间": duration_text(runtime_duration) if runtime_duration is not None and runtime_duration > 0 else "",
             "收入_累计": int(field(line, "m_income") or 0),
             "支出_累计": int(field(line, "m_expenses") or 0),
             "对象ID": identity,
@@ -927,6 +979,11 @@ def main():
     write_csv(OUT("CIM2_发班记录_完整导出"), row_rows)
     write_csv(OUT("CIM2_线路发班配车汇总"), line_schedule_summary)
     write_csv(OUT("CIM2_线路站点客流分布_当前"), stop_rows)
+
+    directional_path = EXPORT / "cimod-directional-timetables.json"
+    if directional_rows or directional_path.exists():
+        directional_path.write_text(json.dumps(directional_rows, ensure_ascii=False, separators=(",", ":")),
+                                    encoding="utf-8")
 
     reporter.start('history')
     all_history, history_summary, core_names = history_rows(root, reporter, workload['history_rows'])
@@ -1056,4 +1113,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[2] == "--native-line-facts":
+        export_native_line_facts()
+    else:
+        main()

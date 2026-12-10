@@ -1,4 +1,4 @@
-"""V3 access/egress adapter, selected only for a native V3-capable kernel."""
+"""Access/egress adapter for the versioned Modifier interface."""
 from map_planning_access_v3 import OfflineAccessTiming, AccessTimingError
 from map_planning_modifier import ModifierTransit
 from map_planning_walk import delivered_events
@@ -36,7 +36,14 @@ class ModifierTransitV3(ModifierTransit):
             trace=self.access.trace(start,node)
             if trace.status!=1:
                 raise AccessTimingError(trace.status)
-            if trace.fixed_length!=step['native_walk_fixed'] or trace.points_fixed is None:
+            if step.get('native_terminal_completion'):
+                if (start or trace.kind!=2 or trace.reason not in (1,2)
+                        or trace.fixed_length!=-1 or trace.points_fixed is not None):
+                    raise ValueError('Modifier terminal completion does not match its segment')
+                step['terminal_completion_reason']=trace.reason
+                continue
+            if (trace.kind!=1 or trace.reason!=0 or trace.fixed_length!=step['native_walk_fixed']
+                    or trace.points_fixed is None):
                 raise ValueError('Modifier access trajectory and clock distance differ')
             step.update(native_walk_trace_fixed=trace.points_fixed,
                         distance_km=trace.fixed_length/1_024_000,distance_authoritative=True)
@@ -47,7 +54,8 @@ class ModifierTransitV3(ModifierTransit):
             status,output=self.access.inspect(action,self._invoke('CorrectedMaxLines'),gap,buffer,limit)
             if status!=1:
                 raise AccessTimingError(status)
-            return self._decode_delivered_choices(action,percent,limit,*output,decorate=self._decorate)
+            return self._decode_delivered_choices(action,percent,limit,*output,decorate=self._decorate,
+                                                  allow_terminal_completion=self.access.version==4)
 
     def score_saved(self,action,path,origin,destination,citizen):
         """Predict the saved ride chain now; never claim historical walk data."""
@@ -62,7 +70,7 @@ class ModifierTransitV3(ModifierTransit):
             units=max(1.,int(self._invoke('TimedProxy',self.S.Int64(TICKS_PER_MINUTE),self.graph.game)))
             steps,metrics,arrival=delivered_events(events,self._path_key(path),int(self.clock.Ticks),
                 scores,fare_groups,int(self.field(action,'m_groupPenalty')),units,
-                int(self.field(action,'CIM2_TransitTaste')))
+                int(self.field(action,'CIM2_TransitTaste')),allow_terminal_completion=self.access.version==4)
             self._decorate(path,steps)
             return steps,metrics,arrival
 

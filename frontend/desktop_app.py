@@ -1018,6 +1018,7 @@ class MainWindow(FluentMainWindow):
         self.line_company.clear()
         self.line_mode.clear()
         self.line_table.setRowCount(0)
+        self.lines_page.set_line_totals(None)
         self._reset_line_page()
         self.empty_state.set_note('')
         self.header.save_chip.set_context(path.name, '正在读取存档…')
@@ -1261,6 +1262,7 @@ class MainWindow(FluentMainWindow):
         if not hasattr(self, 'line_table'):
             return
         from line_query_page import line_display_value
+        from line_table_totals import parsed_line_totals
         rows = self.filtered_lines()
         self.line_count.setText(f"{len(rows)} / {len(self.data.get('lines', []))} 条")
         sorting = self.line_table.isSortingEnabled()
@@ -1269,10 +1271,12 @@ class MainWindow(FluentMainWindow):
         self.line_table.setRowCount(len(rows))
         from stats_typography import ui_font
         body_font = ui_font(FONT_SIZE_BODY)
+        columns = ("公司名称", "运输制式", "线路名称", "地图里程", "折算里程", "单程时间", "核定速度", "今日客流",
+                   "当日发班数", "理论最大车辆需求数", "每周收入", "每周支出", "今日平均单班人次", "今日平均车公里人次")
+        totals_inputs = []
         for ri, row in enumerate(rows):
-            values = [line_display_value(row, name, self.data.get('lines', ())) for name in (
-                "公司名称", "运输制式", "线路名称", "地图里程", "折算里程", "单程时间", "核定速度", "今日客流",
-                "当日发班数", "理论最大车辆需求数", "每周收入", "每周支出", "今日平均单班人次", "今日平均车公里人次")]
+            values = [line_display_value(row, name, self.data.get('lines', ())) for name in columns]
+            totals_inputs.append(dict(zip(columns, values)))
             for ci, value in enumerate(values):
                 cell = item(value if value is not None else "—")
                 cell.setToolTip(cell.text())
@@ -1284,6 +1288,27 @@ class MainWindow(FluentMainWindow):
                     cell.setFont(font)
                 self.line_table.setItem(ri, ci, cell)
             self.line_table.item(ri, 0).setData(Qt.ItemDataRole.UserRole, row["key"])
+        totals = parsed_line_totals(totals_inputs)
+        total_cells = []
+        count_fields = {'今日客流', '当日发班数', '理论最大车辆需求数'}
+        for field in columns:
+            value = totals.get(field)
+            if field == '线路名称':
+                text = '总体'
+            elif field in ('公司名称', '运输制式'):
+                text = ''
+            elif value is None:
+                text = '—'
+            else:
+                text = format(value, ',.0f' if field in count_fields else ',.2f')
+            cell = item(text)
+            font = QFont(body_font)
+            font.setWeight(QFont.Weight.Medium)
+            cell.setFont(font)
+            cell.setForeground(QColor(TEXT_PRIMARY))
+            cell.setToolTip(text)
+            total_cells.append(cell)
+        self.lines_page.set_line_totals(total_cells if rows else None)
         self.line_table.setSortingEnabled(sorting)
         # Sorting changes row indices. Resolve the stable key from actual sorted items.
         selected = next((r for r in rows if r['key'] == self.selected_key), None)
@@ -1319,6 +1344,8 @@ class MainWindow(FluentMainWindow):
     def show_line(self, line):
         from line_query_page import CompactFactCard, shown, line_display_value
         from line_names import line_query_name
+        from line_cimod_view import bind_direction_fact_cards, create_direction_fact_card
+        from line_cimod_schedule import line_direction_data
         from PySide6.QtGui import QAction
         self._selected_line = line
         from display_rules import display_mode
@@ -1333,7 +1360,7 @@ class MainWindow(FluentMainWindow):
             (("线路车库", line.get("线路车库")), None),
             (("开线日期", line.get("开线日期")), ("最近改线日期", line.get("最近改线日期"))),
             (("地图里程", shown(line_display_value(line, "地图里程"), "km")), ("站点数", shown(line_display_value(line, "站点数"), "站"))),
-            (("单程时间", shown(line.get("单程时间"), "min")), ("核定速度", shown(line_display_value(line, "核定速度"), "km/h"))),
+            (("全程时间", shown(line.get("单程时间"), "min")), ("核定速度", shown(line_display_value(line, "核定速度"), "km/h"))),
             (("当日发班数", shown(line_display_value(line, "当日发班数"), "班")), ("平均间隔", line.get("平均间隔"))),
             (("理论最大车辆需求数", shown(line.get("理论最大车辆需求数"), "辆")), ("平均车辆需求数", shown(line.get("平均车辆需求数"), "辆"))),
             (("今日客流", shown(line.get("今日客流"), "人次")), ("平均客流", shown(line.get("平均客流"), "人次"))),
@@ -1355,7 +1382,9 @@ class MainWindow(FluentMainWindow):
                     tooltip += '\n' + line['平均车辆需求数Tooltip']
             elif index == 6:
                 tooltip = '自开线以来的日均客流'
-            card = CompactFactCard(primary, alternate, tooltip=tooltip)
+            card = (create_direction_fact_card(line, primary, alternate)
+                    if index == 0 and line_direction_data(line) is not None
+                    else CompactFactCard(primary, alternate, tooltip=tooltip))
             if index == 4:
                 card.setToolTip('')
                 card.label.setToolTip('')
@@ -1369,6 +1398,9 @@ class MainWindow(FluentMainWindow):
             action.toggled.connect(card.setVisible)
             self.fact_menu.addAction(action)
         self.schedule_panel.set_line(line)
+        bind_direction_fact_cards(line, (self.fact_cards[2], self.fact_cards[3]),
+                                  self.schedule_panel.direction_selection)
+        self.lines_page.fit_ordinary_details()
         self.lines_page.list_footer.setText(f"共 {len(self.data.get('lines', []))} 条线路    选中：{display_name}")
 
     def clear_schedule_tabs(self):

@@ -727,6 +727,7 @@ class MapPage(QWidget):
         if not attached:self.surface._collapse_search()
         if not attached:
             self.canvas.cancel_static_indexes()
+            self.canvas.cancel_static_gpu_base()
             self._generation+=1
             for worker in self.workers:worker.requestInterruption()
             self._prefetch_path=None
@@ -780,6 +781,7 @@ class MapPage(QWidget):
         self._close_building_menu()
         self.canvas.cancel_base_preparation()
         self.canvas.cancel_static_indexes()
+        self.canvas.cancel_static_gpu_base()
         self.planning.set_session({})
         self.surface._collapse_search()
         self._stats_worker=None
@@ -820,7 +822,9 @@ class MapPage(QWidget):
         worker.start()
 
     def map_preparation_pending(self):
-        return self.planning.warming or self.canvas.base_preparation_pending
+        # Route planning and other presets can continue independently after
+        # the current map has a complete first frame.
+        return False
 
     @Slot()
     def _worker_finished(self):
@@ -833,6 +837,7 @@ class MapPage(QWidget):
         if generation!=self._generation:return
         if len(snapshot.roads)+len(snapshot.buildings)+len(snapshot.junctions)>1000:
             self.canvas.prepare_static_indexes(snapshot)
+            self.canvas.prepare_static_gpu_base(snapshot,cache_only=False)
         if self._prefetch_path is not None and not self.session:
             self._prefetch_snapshot=snapshot
             return
@@ -971,6 +976,7 @@ class MapPage(QWidget):
         self._stats_worker = None
         self.canvas.cancel_base_preparation()
         self.canvas.cancel_static_indexes()
+        self.canvas.cancel_static_gpu_base()
         self._failed(self._generation, message)
 
     def apply_state(self,state):
@@ -1048,6 +1054,7 @@ class MapPage(QWidget):
     def stop_workers(self):
         self.canvas.cancel_base_preparation()
         self.canvas.cancel_static_indexes()
+        self.canvas.cancel_static_gpu_base()
         planning_done = self.planning.close()
         self._flush_view_save()
         if self._route_export_dialog is not None:

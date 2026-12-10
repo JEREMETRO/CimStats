@@ -100,7 +100,7 @@ def _transit_penalty(citizen, instructions, constructor, quality, money):
     return penalty & 0xFFFFFFFF
 
 
-def read_planning_inputs(path):
+def read_planning_inputs(path, *, include_routing_service=False):
     """Read a profile and hash from the same bytes without loading the DLL."""
     data = Path(path).read_bytes()
     pe = None
@@ -119,12 +119,15 @@ def read_planning_inputs(path):
         initializer = _instructions(pe, citizen, '.cctor')
         rvas = {0x04000000 | row.Field.row_index: row.Rva for row in tables.FieldRva}
         tick_idle = list(_native_instructions(pe, _instructions(pe, citizen, 'TickIdle')))
-        return {
+        profile = {
             'quality': _weight_array(pe, initializer, quality, rvas),
             'money': _weight_array(pe, initializer, money, rvas),
             'group_penalty': _transit_penalty(citizen, tick_idle, 0x06000000 | constructor.row_index, quality, money),
             'source_sha256': hashlib.sha256(data).hexdigest(),
         }
+        if include_routing_service:
+            profile['routing_service'] = _routing_service(pe)
+        return profile
     except (AttributeError, KeyError, PEFormatError, MethodBodyFormatError, struct.error) as error:
         raise ValueError('Unable to read resident transit inputs from the game assembly') from error
     finally:
@@ -132,29 +135,33 @@ def read_planning_inputs(path):
             pe.close()
 
 
+def _routing_service(pe):
+    types = pe.net.mdtables.TypeDef
+    helper = next((row for row in types if str(row.TypeName) == 'CIM2ArrivalMargin'), None)
+    if helper is None:
+        return None
+    enroll = _only((row for row in helper.MethodList if str(row.row.Name) == 'Enroll'), 'transit enrollment')
+    manager = _only((row for row in types if str(row.TypeName) == 'PathManager'), 'PathManager')
+    instructions = _instructions(pe, manager, 'AddAction')
+    token = 0x06000000 | enroll.row_index
+    index = _only((i for i, instruction in enumerate(instructions)
+                   if instruction.mnemonic == 'call' and _operand_token(instruction) == token),
+                  'transit enrollment call')
+    args = instructions[index - 5:index]
+    if len(args) != 5 or [arg.mnemonic for arg in args[:2]] != ['ldarg.1', 'ldarg.2']:
+        raise ValueError('Unsupported transit enrollment arguments')
+    enabled, gap, buffer = (_int_constant(arg) for arg in args[2:])
+    if enabled not in (0, 1) or gap is None or not 1 <= gap <= 1440 or buffer is None or not 0 <= buffer <= 1440:
+        raise ValueError('Invalid transit service parameters')
+    return bool(enabled), gap, buffer
+
+
 def read_routing_service(path):
-    """Read the runtime's actual AddAction enrollment literals once at load."""
+    """Read the actual AddAction enrollment literals from the assembly."""
     pe = None
     try:
         pe = dnfile.dnPE(data=Path(path).read_bytes(), clr_lazy_load=True)
-        types = pe.net.mdtables.TypeDef
-        helper = next((row for row in types if str(row.TypeName) == 'CIM2ArrivalMargin'), None)
-        if helper is None:
-            return None
-        enroll = _only((row for row in helper.MethodList if str(row.row.Name) == 'Enroll'), 'transit enrollment')
-        manager = _only((row for row in types if str(row.TypeName) == 'PathManager'), 'PathManager')
-        instructions = _instructions(pe, manager, 'AddAction')
-        token = 0x06000000 | enroll.row_index
-        index = _only((i for i, instruction in enumerate(instructions)
-                       if instruction.mnemonic == 'call' and _operand_token(instruction) == token),
-                      'transit enrollment call')
-        args = instructions[index - 5:index]
-        if len(args) != 5 or [arg.mnemonic for arg in args[:2]] != ['ldarg.1', 'ldarg.2']:
-            raise ValueError('Unsupported transit enrollment arguments')
-        enabled, gap, buffer = (_int_constant(arg) for arg in args[2:])
-        if enabled not in (0, 1) or gap is None or not 1 <= gap <= 1440 or buffer is None or not 0 <= buffer <= 1440:
-            raise ValueError('Invalid transit service parameters')
-        return bool(enabled), gap, buffer
+        return _routing_service(pe)
     except (AttributeError, KeyError, PEFormatError, MethodBodyFormatError, struct.error) as error:
         raise ValueError('Unable to read transit service configuration') from error
     finally:
@@ -162,7 +169,7 @@ def read_routing_service(path):
             pe.close()
 
 
-def read_routing_interfaces(path):
+def _routing_interfaces(path, *, require_access_contract=False):
     """Identify installed APIs once, without executing the game assembly."""
     pe = None
     try:
@@ -180,10 +187,36 @@ def read_routing_interfaces(path):
             if len(code)!=2 or code[1].mnemonic!='ret' or (version:=_int_constant(code[0])) is None:
                 raise ValueError('Unsupported routing version getter')
             versions[key]=version
+        if require_access_contract:
+            from map_planning_access_v3 import ACCESS_VERSIONS, OfflineAccessTiming
+            version=versions['access']
+            if versions['choice']!=1 or version not in ACCESS_VERSIONS:
+                return False
+            if not {'InspectTimedChoices',f'InspectTimedChoicesV{version}',f'ScoreTimedPathV{version}',
+                    'RoutingWalkTimingVersion','RoutingCandidatePercent','RoutingOptimizationEnabled',
+                    'TimedPathContains'}.issubset(names):
+                return False
+            walk=next((row for row in pe.net.mdtables.TypeDef if str(row.TypeName)=='CIM2WalkTiming'),None)
+            if walk is None:
+                return False
+            walk_names={str(row.row.Name) for row in walk.MethodList}
+            required=set(OfflineAccessTiming.WALK_METHODS)
+            required.update(('BeginOfflineWalkTiming','StepOfflineWalkTiming','EndOfflineWalkTiming','InspectStatus'))
+            if version==4:
+                required.add('GetAccessSegmentV4')
+            return required.issubset(walk_names)
         return versions
     finally:
         if pe is not None:
             pe.close()
+
+
+def read_routing_interfaces(path):
+    return _routing_interfaces(path)
+
+
+def supports_installed_routing(path):
+    return _routing_interfaces(path,require_access_contract=True) is True
 
 
 def read_choice_interface(path):

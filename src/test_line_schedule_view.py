@@ -771,3 +771,29 @@ def test_rounded_timetable_tooltip_retains_the_original_midnight_seconds(panel):
     row=dict(row,_daily_raw_ticks=635071967850000000,clock_seconds=0)
     panel.matrix.set_entries([row])
     assert '完整时刻：23:59:45' in panel.matrix.tooltip_for(0)
+
+
+def test_weekend_group_recomputes_old_cache_and_reflows_periods(panel, qt_application):
+    from line_schedule import prepare_schedule
+
+    entries = [{'time': time} for time in ('04:00','04:10','08:00','08:20','11:00','11:15','18:00','18:30')]
+    panel.resize(900,500)
+    panel.set_line({'班次': {'周一': entries,'周六': entries,'周日': entries,'周末': entries},
+                    '时刻表': {'周六': prepare_schedule(entries)}})
+    for group in ('周六','周日','周末'):
+        panel.set_current_group(group)
+        assert panel.summary['period_layout'] == 'single_peak'
+        assert panel.summary_values['morning_peak'].text() == '15m0s'
+        assert panel.summary_values['offpeak'].text() == '25m0s'
+        assert panel.summary_values['night'].text() == '10m0s'
+        assert panel.summary_labels['morning_peak'].text() == '高峰平均间隔'
+        assert panel._summary_tiles['evening_peak'].isHidden()
+    panel.resize(310,500)
+    qt_application.processEvents()
+    assert tuple(key for key,host in panel._summary_tiles.items() if not host.isHidden()) == ('service','count')
+    panel.set_current_group('周一')
+    assert tuple(key for key,host in panel._summary_tiles.items() if not host.isHidden()) == ('service','count')
+    panel.resize(900,500)
+    qt_application.processEvents()
+    assert all(not host.isHidden() for host in panel._summary_tiles.values())
+    assert panel.summary_labels['morning_peak'].text() == '早高峰平均间隔'

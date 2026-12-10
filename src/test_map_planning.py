@@ -1,3 +1,5 @@
+import pytest
+
 from map_planning import MODES, PlanningOD, route_from_native
 from map_model import MapBuilding, MapLane, MapRoad, MapRoute, MapSnapshot, MapStop, RouteDirection
 from map_planning_geometry import PlanningGeometry
@@ -79,6 +81,10 @@ def test_native_plan_preserves_multiple_public_alternatives():
     graph = PlanningGraph.__new__(PlanningGraph)
     graph.buildings = {1: object(), 2: object()}
     graph.routing_active, graph.poisoned = True, False
+    graph.directional_timetable = False
+    graph.directional_timetable_restored = False
+    graph.directional_timetable_error = None
+    graph.public_core_mismatch = False
     graph.S = SimpleNamespace(Exception=ValueError)
     alternatives = [dict(mode='public', status='ok', impedance=10),
                     dict(mode='public', status='ok', impedance=20)]
@@ -86,6 +92,75 @@ def test_native_plan_preserves_multiple_public_alternatives():
     rows = graph.plan(1, 2, 0, MODES, departure_ticks=100)
     assert [row['mode'] for row in rows] == ['walk', 'public', 'public', 'car']
     assert rows[1:3] == alternatives
+    graph.public_core_mismatch = True
+    rows = graph.plan(1, 2, 0, MODES, departure_ticks=100)
+    assert rows == [dict(mode='walk',status='ok'),
+                    dict(mode='public',status='unavailable',reason='installed_modifier_incompatible'),
+                    dict(mode='car',status='ok')]
+    graph.directional_timetable = True
+    rows = graph.plan(1, 2, 0, MODES, departure_ticks=100)
+    assert rows[1] == dict(mode='public', status='unavailable', reason='directional_timetable_unsupported')
+    assert [rows[0]['status'], rows[2]['status']] == ['ok', 'ok']
+    graph.directional_timetable_restored = True
+    graph.public_core_mismatch = False
+    rows = graph.plan(1, 2, 0, MODES, departure_ticks=100)
+    assert rows[1:3] == alternatives
+    graph.directional_timetable_restored = False
+    graph.directional_timetable_error = 'Saved stops changed'
+    rows = graph.plan(1, 2, 0, MODES, departure_ticks=100)
+    assert rows[1] == dict(mode='public', status='unavailable',
+                           reason='directional_timetable_restore_failed', error='Saved stops changed')
+
+
+@pytest.mark.parametrize('restore_status', [1, -1])
+def test_extended_timetable_requires_native_restore(monkeypatch, tmp_path, restore_status):
+    from types import SimpleNamespace as Obj
+    import map_planning_native as native
+    import map_name_source
+    from cimod_timetable import FOOTER, MAGIC
+
+    save = tmp_path / 'city.save'
+    save.write_bytes(b'save' + FOOTER.pack(1, bytes(32), MAGIC))
+    calls = []
+    stream = Obj(Dispose=lambda: calls.append('close'))
+    manager = object()
+    game = object()
+
+    def restore(target, args):
+        assert args == [game, stream, ':42:Original Map', 1234, None, None]
+        calls.append('restore')
+        args[4:] = [[123, 456], None] if restore_status == 1 else [None, 'Stop slots changed']
+        return restore_status
+
+    methods = dict(RoutingDirectionalTimetableVersion=Obj(Invoke=lambda *args: 1),
+                   RestoreOfflineTimetables=Obj(Invoke=restore))
+    assembly = Obj(GetType=lambda name: Obj(GetMethod=lambda method, flags: methods.get(method)))
+    graph = native.PlanningGraph.__new__(native.PlanningGraph)
+    graph.e, graph.flags = Obj(ASM=assembly), 0
+    graph.root, graph.catalog, graph.game = object(), {}, game
+    graph.S = Obj(String=str, Int64=int, Exception=RuntimeError,
+                  IO=Obj(File=Obj(OpenRead=lambda path: stream)))
+    graph.save_clock_ticks, graph.routing_active = 1234, True
+    graph.routing_status = {'access_timing_interface': 4}
+    graph.modifier, graph.directional_timetable_restored = None, False
+    graph._args = lambda *args: list(args)
+    modifier = Obj(set_departure=lambda ticks: calls.append(ticks), close=lambda: calls.append('dispose'))
+    monkeypatch.setattr(map_name_source, 'read_save_map_name', lambda path: Obj(raw_reference=':42:Original Map'))
+    monkeypatch.setattr(native, 'NativeCoverageQuery', lambda *args, **kwargs: Obj(manager=manager, _guarded_cells=()))
+    monkeypatch.setattr(native, 'create_modifier_transit', lambda graph, manager: modifier)
+
+    graph.restore_timetable(save)
+
+    assert calls[:3] == [1234, 'restore', 'close']
+    assert graph.directional_timetable
+    assert graph.directional_timetable_restored == (restore_status == 1)
+    if restore_status == 1:
+        assert graph.modifier is modifier
+        assert graph.routing_status['registered_timetable_line_ids'] == [123, 456]
+    else:
+        assert graph.modifier is None
+        assert graph.directional_timetable_error == 'Stop slots changed'
+        assert calls[-1] == 'dispose'
 
 
 def test_each_public_alternative_keeps_its_own_path_score_and_arrival():
@@ -287,11 +362,17 @@ def test_transit_does_not_connect_across_missing_geometry_or_use_an_off_line_sto
     assert trip.steps[0].stop_positions == ((0, 1, a), (1, 2, b), (3, 4, b), (4, 5, c))
 
 
-def test_saved_transit_returns_ride_timing_without_unserialized_walk_timing():
+@pytest.mark.parametrize('enabled',[True,False])
+def test_saved_transit_only_predicts_ride_timing_when_service_is_enabled(enabled):
     from types import SimpleNamespace as Obj
     from map_planning_native import PlanningGraph
 
     graph = PlanningGraph.__new__(PlanningGraph)
+    graph.routing_service = (enabled,180,45)
+    graph.public_core_mismatch = False
+    graph.directional_timetable = False
+    graph.directional_timetable_restored = False
+    graph.directional_timetable_error = None
     graph.buildings = {100: 100}
     graph._identity = int
     graph._passenger_stop = lambda stop: (stop, str(stop))
@@ -313,14 +394,14 @@ def test_saved_transit_returns_ride_timing_without_unserialized_walk_timing():
         dict(travel_time_ticks=40, departure_ticks=320, arrival_ticks=360),
     ))
     data = graph.resident(**entry)
-    assert scoring_inputs==[dict(origin=100,destination=200,citizen=3)]
+    assert scoring_inputs==([dict(origin=100,destination=200,citizen=3)] if enabled else [])
     access, ride, egress = data['steps']
     assert data['departure_ticks'] == 100
     assert 'travel_time_ticks' not in data and 'arrival_ticks' not in data
     assert 'travel_time_ticks' not in access and 'departure_ticks' not in access
     assert 'travel_time_ticks' not in egress and 'arrival_ticks' not in egress
-    assert ride['travel_time_ticks'] == 180
-    assert ride['waiting_time_ticks'] == 20
+    assert ride.get('travel_time_ticks') == (180 if enabled else None)
+    assert ride.get('waiting_time_ticks') == (20 if enabled else None)
 
 
 def test_saved_walking_route_keeps_geometry_without_reporting_trip_distance_or_time():

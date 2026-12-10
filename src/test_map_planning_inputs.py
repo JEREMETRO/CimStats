@@ -10,14 +10,37 @@ from map_planning_inputs import read_planning_inputs
 def test_packaged_kernel_matches_the_declared_modifier_compatibility():
     from app_metadata import MODIFIER_ROUTING_VERSION,MODIFIER_ROUTING_SHA256
     kernel=Path(__file__).resolve().parents[1]/'data'/'Assembly-CSharp.modifier-routing.dll'
-    assert MODIFIER_ROUTING_VERSION=='0.3.2'
+    assert MODIFIER_ROUTING_VERSION=='0.3.3'
     assert hashlib.sha256(kernel.read_bytes()).hexdigest()==MODIFIER_ROUTING_SHA256
     from map_planning_inputs import read_routing_interfaces
-    assert read_routing_interfaces(kernel)==dict(choice=1,access=3)
+    assert read_routing_interfaces(kernel)==dict(choice=1,access=4)
+    from map_planning_inputs import supports_installed_routing
+    assert supports_installed_routing(kernel)
 
 
-@pytest.mark.parametrize('access',[0,3])
-def test_resolver_does_not_silently_substitute_an_older_installed_walk_interface(tmp_path,monkeypatch,access):
+def test_portable_planning_uses_only_packaged_runtime_by_default(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import map_geometry
+    import map_planning as planning
+
+    for key in ('CIMSTATS_PLANNING_INPUT_ASSEMBLY', 'CIM2_MODIFIER_ROUTING_ASSEMBLY', 'CIM2_GAME_ROOT'):
+        monkeypatch.delenv(key, raising=False)
+    installed = tmp_path / 'Steam' / 'CIM2_Data'
+    (installed / 'Managed').mkdir(parents=True)
+    (installed / 'Managed' / 'Assembly-CSharp.dll').touch()
+    monkeypatch.setattr(map_geometry, '_discover_bundles', lambda *_: installed / 'Data' / 'Bundles')
+    service = SimpleNamespace(runtime_data=tmp_path / 'data', managed=tmp_path / 'game_runtime' / 'Managed',
+                              bundles=None)
+    bundled = service.runtime_data / 'Assembly-CSharp.modifier-routing.dll'
+
+    assert planning._planning_input_assembly(service, bundled) == bundled
+    assert planning._routing_assembly(service) == bundled
+    monkeypatch.setenv('CIM2_GAME_ROOT', str(installed.parent))
+    assert planning._planning_input_assembly(service, bundled) == installed / 'Managed' / 'Assembly-CSharp.dll'
+
+
+@pytest.mark.parametrize('compatible',[False,True])
+def test_resolver_only_selects_a_compatible_installed_walk_interface(tmp_path,monkeypatch,compatible):
     from types import SimpleNamespace
     import map_planning as planning
     import map_planning_inputs as inputs
@@ -25,8 +48,8 @@ def test_resolver_does_not_silently_substitute_an_older_installed_walk_interface
     installed=tmp_path/'installed.dll';installed.touch()
     service=SimpleNamespace(runtime_data=tmp_path)
     monkeypatch.setattr(planning,'_planning_input_assembly',lambda *_:installed)
-    monkeypatch.setattr(inputs,'read_routing_interfaces',lambda *_:dict(choice=1,access=access))
-    assert planning._routing_assembly(service)==(installed if access==3 else bundled)
+    monkeypatch.setattr(inputs,'supports_installed_routing',lambda *_:compatible)
+    assert planning._routing_assembly(service)==(installed if compatible else bundled)
 
 
 GAME_ASSEMBLY = Path(__file__).resolve().parents[1] / 'game_runtime/Managed/Assembly-CSharp.dll'
@@ -39,6 +62,15 @@ def test_reads_vanilla_game_planning_inputs():
         'group_penalty': 102400,
         'source_sha256': hashlib.sha256(GAME_ASSEMBLY.read_bytes()).hexdigest(),
     }
+    profile=read_planning_inputs(GAME_ASSEMBLY,include_routing_service=True)
+    assert profile['routing_service'] is None
+
+
+def test_reads_enrollment_from_the_same_bytes_as_the_weight_profile():
+    kernel=Path(__file__).resolve().parents[1]/'data'/'Assembly-CSharp.modifier-routing.dll'
+    profile=read_planning_inputs(kernel,include_routing_service=True)
+    assert profile['routing_service']==(True,180,30)
+    assert profile['source_sha256']==hashlib.sha256(kernel.read_bytes()).hexdigest()
 
 
 def test_uses_selected_assembly_weights_and_public_constructor(tmp_path):

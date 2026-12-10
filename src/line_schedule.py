@@ -19,16 +19,8 @@ OPERATING_DAY_START = 5 * 3600 * TICKS_PER_SECOND
 STOP_GAP_TICKS = 180 * 60 * TICKS_PER_SECOND
 WEEKDAY_MASK = 0x7F
 
-# Confirmed query periods. Every range is half-open [start, end).
-PERIOD_RULES = {
-    'morning_peak': (('07:30', '09:30'),),
-    'evening_peak': (('17:00', '19:30'),),
-    'peak': (('07:30', '09:30'), ('17:00', '19:30')),
-    'offpeak': (('05:30', '07:30'), ('09:30', '17:00'), ('19:30', '24:00')),
-    'night': (('00:00', '05:30'),),
-}
-PERIOD_LABELS = {'morning_peak': '早高峰', 'evening_peak': '晚高峰',
-                 'peak': '高峰', 'offpeak': '平峰', 'night': '夜间'}
+from schedule_periods import (PERIOD_RULES, PERIOD_LABELS, period_rules_for_day,
+                              period_rules_for_group, period_layout)
 
 
 def optional_integer(value):
@@ -177,7 +169,8 @@ def prepare_schedule(entries, period_rules=None, *, display_tick=None) -> dict:
         row = deepcopy(source)
         raw_tick = departure_tick(row)
         tick = raw_tick % DAY_TICKS if raw_tick is not None else None
-        next_day = tick is not None and tick < OPERATING_DAY_START
+        next_day = (raw_tick >= DAY_TICKS if row.get('native_operating_day') and raw_tick is not None
+                    else tick is not None and tick < OPERATING_DAY_START)
         original_time = row.get('original_time', row.get('发班时间', row.get('time', '')))
         time, displayed = _departure_labels(tick, next_day, display_tick)
         diagnostics = [str(row['diagnostic'])] if row.get('diagnostic') else []
@@ -211,7 +204,13 @@ def prepare_schedule(entries, period_rules=None, *, display_tick=None) -> dict:
     running_days_complete = all(row.get('running_day_valid', True) for _, row in normalized)
     complete = len(valid) == len(normalized) and running_days_complete
     all_day = bool(pairs) and complete and all(gap < STOP_GAP_TICKS for _, gap in pairs)
-    if all_day:
+    explicit_day = bool(valid) and all(row.get('native_operating_day') for _, row in valid)
+    if explicit_day:
+        # Cimod supplies absolute offsets within the selected operating day.
+        explicit_calendar = [departure_tick(row) for _, row in valid]
+        pairs = [(a % DAY_TICKS, b - a) for a, b in zip(explicit_calendar, explicit_calendar[1:])]
+        all_day &= explicit_calendar[-1] < DAY_TICKS
+    if all_day and not explicit_day:
         normalized = calendar
         valid = calendar
         for tick, row in normalized:
@@ -222,6 +221,14 @@ def prepare_schedule(entries, period_rules=None, *, display_tick=None) -> dict:
     segments = []
     if all_day:
         segments = [dict(first='00:00', last='24:00', count=len(valid), text='00:00–24:00')]
+    elif explicit_day and running_days_complete:
+        starts = [0] + [index+1 for index, (_, gap) in enumerate(pairs) if gap >= STOP_GAP_TICKS]
+        for begin, end in zip(starts, (*starts[1:], len(explicit_calendar))):
+            first = _departure_labels(explicit_calendar[begin], False, display_tick)[1]
+            last = _departure_labels(explicit_calendar[end-1], False, display_tick)[1]
+            count = end - begin
+            segments.append(dict(first=first, last=last, count=count,
+                                 text=first if count == 1 else f'{first}–{last}'))
     elif valid and running_days_complete:
         starts = [(index + 1) % len(calendar) for index, (_, gap) in enumerate(pairs)
                   if gap >= STOP_GAP_TICKS]
@@ -272,6 +279,7 @@ def prepare_schedule(entries, period_rules=None, *, display_tick=None) -> dict:
     result['invalid_count'] = len(normalized) - len(valid)
     service_note = (f"运营区间：{result['service_text']}；" +
                    ("全天运营，网格从00:00按当日时钟排序，所有班次为同日。" if all_day else
+                    "按 Cimod 班表保存的运营日排序并标记次日。" if explicit_day else
                     "网格按05:00运营日分界排序并标记次日。") +
                     "摘要首末班是按圆周≥180分钟停运空档确定的完整连续段起止，不是网格的首末条；"
                     "完整段跨05:00仍连续，摘要中的次日标记沿段内时间递增延续。")
@@ -280,6 +288,7 @@ def prepare_schedule(entries, period_rules=None, *, display_tick=None) -> dict:
     if not running_days_complete:
         service_note += '运行日未知，不能假定这些记录属于同一天，首末班及运营段显示—。'
     result['first_tooltip'] = result['last_tooltip'] = service_note
+    result['period_layout'] = period_layout(rules)
     result['period_diagnostics'] = {}
     result['period_ranges'] = {}
     for period, label in PERIOD_LABELS.items():

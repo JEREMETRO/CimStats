@@ -1,4 +1,4 @@
-"""Native v3 access/egress binding.
+"""Native access/egress binding for interface versions 3 and 4.
 
 The caller owns the serialized graph and shared walk. Consume inspection
 outputs inside this scope, then close access before closing the shared walk.
@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 MEASUREMENT_SEED=1337
+ACCESS_VERSIONS=(3,4)
 
 
 class AccessStatus(IntEnum):
@@ -29,19 +30,25 @@ class AccessTrace:
     status: int
     fixed_length: int
     points_fixed: tuple | None
+    kind: int = 1
+    reason: int = 0
 
 
 class OfflineAccessTiming:
     WALK_METHODS=('BeginOfflineAccessWalk','StepOfflineAccessWalk',
                   'EndOfflineAccessWalk','GetAccessWalkTrace','TakeOfflineWalkAction')
-    CHOICE_METHODS=('InspectTimedChoicesV3','ScoreTimedPathV3')
-
     def __init__(self,graph,walk,choice_methods):
         getter=choice_methods.get('RoutingAccessTimingVersion')
         version=int(getter.Invoke(None,None)) if getter is not None else None
-        if version!=3:raise ValueError('Modifier access timing interface v3 is unavailable')
+        if version not in ACCESS_VERSIONS:raise ValueError('Modifier access timing interface v3 or v4 is unavailable')
+        self.version=version
+        self.inspect_method=f'InspectTimedChoicesV{version}'
+        self.score_method=f'ScoreTimedPathV{version}'
+        self.trace_method='GetAccessSegmentV4' if version==4 else 'GetAccessWalkTrace'
         missing=[name for name in self.WALK_METHODS if name not in walk.methods]
-        missing.extend(name for name in self.CHOICE_METHODS if name not in choice_methods)
+        if self.trace_method not in walk.methods and self.trace_method not in missing:
+            missing.append(self.trace_method)
+        missing.extend(name for name in (self.inspect_method,self.score_method) if name not in choice_methods)
         if missing:raise ValueError('Incomplete Modifier access timing interface: '+', '.join(missing))
         self.graph,self.walk,self.choice_methods=graph,walk,choice_methods
         self.handle=self.walk_handle=None
@@ -86,23 +93,28 @@ class OfflineAccessTiming:
         self._active();S=self.graph.S
         args=self.graph._args(self.walk_handle,self.handle,action,S.Int32(maximum),S.Int32(gap),
                               S.Int32(buffer),S.Int32(limit),None,None,None,None,None)
-        status=int(self.choice_methods['InspectTimedChoicesV3'].Invoke(None,args))
+        status=int(self.choice_methods[self.inspect_method].Invoke(None,args))
         return status,tuple(args[index] for index in range(7,12))
 
     def score(self,action,path,departure,gap,buffer):
         self._active();S=self.graph.S
         args=self.graph._args(self.walk_handle,self.handle,action,path,S.Int64(departure),
                               S.Int32(gap),S.Int32(buffer),None,None)
-        status=int(self.choice_methods['ScoreTimedPathV3'].Invoke(None,args))
+        status=int(self.choice_methods[self.score_method].Invoke(None,args))
         return status,args[7],args[8]
 
     def trace(self,start,node):
         self._active();S=self.graph.S
-        args=self.graph._args(self.handle,S.Boolean(start),node,S.UInt32(0),None)
-        status=self.walk.methods['GetAccessWalkTrace'].Invoke(None,args)
-        points=args[4]
+        if self.version==4:
+            args=self.graph._args(self.handle,S.Boolean(start),node,S.Int32(0),S.Int32(0),S.Int64(-1),None)
+            status=self.walk.methods[self.trace_method].Invoke(None,args)
+            kind,reason,length,points=(args[i] for i in range(3,7))
+        else:
+            args=self.graph._args(self.handle,S.Boolean(start),node,S.UInt32(0),None)
+            status=self.walk.methods[self.trace_method].Invoke(None,args)
+            kind,reason,length,points=1,0,args[3],args[4]
         copied=None if points is None else tuple((int(p.x),int(p.y),int(p.z)) for p in points)
-        return AccessTrace(int(status),int(args[3]),copied)
+        return AccessTrace(int(status),int(length),copied,int(kind),int(reason))
 
     def close(self):
         handle,self.handle=self.handle,None

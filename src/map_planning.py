@@ -44,6 +44,7 @@ class PlanningStep:
     departure_ticks: int | None = None
     arrival_ticks: int | None = None
     stop_positions: tuple[tuple[int, int, Point], ...] = ()
+    terminal_completion_reason: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +103,8 @@ def _step_from_native(index, row):
                         row.get('direction_stop_name'), tuple(tuple(v) for v in row.get('passed_stop_names', ())),
                         row.get('station_count'), row.get('travel_time_ticks'), row.get('waiting_time_ticks'),
                         row.get('departure_ticks'), row.get('arrival_ticks'),
-                        tuple((slot, identity, tuple(point)) for slot, identity, point in row.get('stop_positions', ())))
+                        tuple((slot, identity, tuple(point)) for slot, identity, point in row.get('stop_positions', ())),
+                        row.get('terminal_completion_reason'))
 
 
 def route_from_native(row):
@@ -138,12 +140,6 @@ def _planning_input_assembly(service, routing_assembly):
         return Path(game) / 'CIM2_Data' / 'Managed' / 'Assembly-CSharp.dll'
     if service.managed.parent.name.lower() == 'cim2_data':
         return service.managed / 'Assembly-CSharp.dll'
-    from map_geometry import _discover_bundles
-    bundles = service.bundles or _discover_bundles(service.runtime_data, service.managed)
-    if bundles is not None:
-        installed = Path(bundles).parent.parent / 'Managed' / 'Assembly-CSharp.dll'
-        if installed.is_file():
-            return installed
     return Path(routing_assembly)
 
 
@@ -159,9 +155,8 @@ def _routing_assembly(service, configured=None):
     bundled = service.runtime_data / 'Assembly-CSharp.modifier-routing.dll'
     installed = _planning_input_assembly(service, bundled)
     if installed != bundled and installed.is_file():
-        from map_planning_inputs import read_routing_interfaces
-        interfaces=read_routing_interfaces(installed)
-        if interfaces['choice']==1 and interfaces['access']==3:
+        from map_planning_inputs import supports_installed_routing
+        if supports_installed_routing(installed):
             return installed
     return bundled
 
@@ -241,8 +236,11 @@ class NativePlanningSource:
         self._kernel_identity = _file_identity(self._assembly)
         self._input_assembly = _planning_input_assembly(service, self._assembly)
         self._input_identity = _file_identity(self._input_assembly)
-        inputs = read_planning_inputs(self._input_assembly)
+        inputs = read_planning_inputs(self._input_assembly,include_routing_service=True)
         inputs['assembly_path'] = str(self._input_assembly)
+        bundled = service.runtime_data / 'Assembly-CSharp.modifier-routing.dll'
+        routing_source = ('explicit' if self._configured_assembly else
+                          'bundled_fallback' if self._assembly == bundled else 'installed')
         # Use the existing local map cache root. Some Windows hosts give TEMP
         # a path containing URI delimiters which .NET cannot load from.
         service.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -254,7 +252,7 @@ class NativePlanningSource:
                                  assembly=str(self._assembly) if self._assembly.is_file() else None,
                                  bundles=str(service.bundles) if service.bundles else None,
                                  asset_catalog=str(service.asset_catalog) if service.asset_catalog.is_file() else None,
-                                 planning_inputs=inputs,
+                                 planning_inputs=inputs,routing_source=routing_source,
                                  source_hash=getattr(self._geometry, 'source_hash', '')))
         tail = (['--map-planning-native-worker', str(config)] if getattr(sys, 'frozen', False) else
                 ['-B', str(Path(__file__).with_name('map_planning_native.py')), str(config)])

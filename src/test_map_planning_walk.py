@@ -3,7 +3,7 @@ import pytest
 from map_planning_walk import delivered_events,OfflineWalkTiming
 
 
-@pytest.mark.parametrize('version',[None,3,4])
+@pytest.mark.parametrize('version',[None,3,4,5])
 def test_transit_factory_negotiates_the_actual_loaded_kernel(monkeypatch,version):
     import map_planning_modifier as base
     import map_planning_modifier_v3 as access
@@ -12,11 +12,11 @@ def test_transit_factory_negotiates_the_actual_loaded_kernel(monkeypatch,version
     graph=Obj(e=Obj(ASM=Obj(GetType=lambda *_:helper)),flags=0)
     monkeypatch.setattr(base,'ModifierTransit',lambda *_:'v2')
     monkeypatch.setattr(access,'ModifierTransitV3',lambda *_:'v3')
-    if version==4:
+    if version==5:
         with pytest.raises(ValueError,match='Unsupported'):
             base.create_modifier_transit(graph,None)
     else:
-        assert base.create_modifier_transit(graph,None)==('v3' if version==3 else 'v2')
+        assert base.create_modifier_transit(graph,None)==('v3' if version in (3,4) else 'v2')
 
 
 def test_native_delivered_clock_and_transfer_distance_remain_authoritative():
@@ -141,5 +141,44 @@ def test_private_access_v3_preserves_native_status_trace_and_scoped_lifetime():
     with pytest.raises(InterruptedError):
         binding.prepare(action,origin,destination,7,cancelled=lambda:True)
     assert calls[-1]==('EndOfflineAccessWalk',(access,)) and binding.handle is None
-    with pytest.raises(ValueError,match='v3 is unavailable'):
+    with pytest.raises(ValueError,match='v3 or v4 is unavailable'):
         OfflineAccessTiming(graph,walk,{})
+
+
+def test_v4_terminal_keeps_native_clock_without_a_measured_walk():
+    rows = ((1,100,100,120,130,200),(-2,-1,200,200,200,200))
+    steps,metrics,arrival = delivered_events(rows,((854188,13),),100,(100,30),1,10,1,0,allow_terminal_completion=True)
+    assert steps[-1] == dict(departure_ticks=200,arrival_ticks=200,native_terminal_completion=True)
+    assert metrics['walk_minutes'] == 20/600_000_000
+    assert arrival == 200
+    with pytest.raises(ValueError,match='egress'):
+        delivered_events(rows,((854188,13),),100,(100,30),1,10,1,0)
+
+
+@pytest.mark.parametrize('terminal',[(-2,0,200,200,200,200),(-2,-1,200,201,201,201),(-3,-1,200,200,200,200)])
+def test_v4_rejects_malformed_terminal_events(terminal):
+    with pytest.raises(ValueError,match='egress'):
+        delivered_events(((1,100,100,120,130,200),terminal),((854188,13),),100,(100,30),1,10,1,0,
+                         allow_terminal_completion=True)
+
+
+def test_terminal_geometry_keeps_measured_walk_and_ride_only():
+    from map_model import MapSnapshot
+    from map_planning_geometry import PlanningGeometry
+    from map_planning import route_from_native
+    geometry=PlanningGeometry(MapSnapshot())
+    geometry._ride=lambda _:(( ((1.,0.,0.),(2.,0.,0.)),),(),True)
+    geometry._direction_stop=lambda _:None
+    geometry._road_paths=lambda *_:pytest.fail('Terminal completion must never ask for a road path')
+    endpoints=dict(from_id=1,to_id=2,from_kind='stop',to_kind='building')
+    row=dict(mode='public',status='ok',steps=[
+        dict(kind='walk',native_walk_trace_fixed=((0,0,0),(1024,0,0)),distance_km=.001,**endpoints),
+        dict(kind='ride',transit=[],**endpoints),
+        dict(kind='terminal_completion',terminal_completion_reason=2,arrival_ticks=200,**endpoints)])
+    geometry.apply(row)
+    route=route_from_native(row)
+    assert row['geometry_complete']
+    assert route.walk_distance_km==.001
+    assert route.distance_scope=='measured_segments'
+    assert route.steps[-1].paths==() and route.steps[-1].distance_km is None
+    assert route.steps[-1].terminal_completion_reason==2

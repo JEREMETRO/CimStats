@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from math import ceil
 from pathlib import Path
 
+from PySide6.QtCore import QSignalBlocker
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal, Slot, QTimer
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QPainter
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -21,7 +22,8 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
 from qfluentwidgets import (ComboBox, FluentIcon, IconWidget, TogglePushButton,
                             TransparentToolButton, ToolTip)
 
-from line_schedule import precise_departure_clock, PERIOD_LABELS, prepare_schedule, rounded_schedule_presentation, timetable_entry_inactive
+from line_schedule import (PERIOD_LABELS, period_layout, period_rules_for_group, precise_departure_clock,
+                           prepare_schedule, rounded_schedule_presentation, timetable_entry_inactive)
 import stats_tokens as tokens
 from stats_typography import ui_font
 from stats_icons import colored_icon
@@ -127,7 +129,7 @@ class ScheduleMatrix(QWidget):
     def background_color(entry):
         if entry.get('next_day'):
             key='next_day'
-        elif entry.get('period') == 'morning_peak' or entry.get('morning_peak'):
+        elif entry.get('period') in ('morning_peak', 'peak') or entry.get('morning_peak'):
             key='morning_peak'
         elif entry.get('period') == 'evening_peak' or entry.get('evening_peak'):
             key='evening_peak'
@@ -366,6 +368,12 @@ class SchedulePanel(QFrame):
         apply_emphasis_font(self.title_label, tokens.FONT_SIZE_CHART_TITLE)
         self.title_label.setFixedHeight(24)
         heading.addWidget(self.title_label)
+        from line_cimod_view import DirectionSelection, DirectionSelector
+        self.direction_selection = DirectionSelection(self)
+        self._cimod_direction = DirectionSelector(self.direction_selection, self, '发班时刻表方向')
+        self._cimod_direction.hide()
+        self.direction_selection.changed.connect(self._change_cimod_direction)
+        heading.addWidget(self._cimod_direction)
         self.overflow_label = QLabel('滚动查看全部班次', self)
         self.overflow_label.setObjectName('hint')
         self.overflow_label.setStyleSheet(
@@ -485,6 +493,7 @@ class SchedulePanel(QFrame):
         period_row=QHBoxLayout(self.period_legend)
         period_row.setContentsMargins(0,0,0,0); period_row.setSpacing(8)
         self.period_swatches={}
+        self.period_legend_labels={}
         for key,name in [('morning_peak','早高峰'),('evening_peak','晚高峰'),('night','夜间'),('next_day','次日')]:
             item=QWidget(self.period_legend); row=QHBoxLayout(item)
             row.setContentsMargins(0,0,0,0); row.setSpacing(4)
@@ -494,6 +503,7 @@ class SchedulePanel(QFrame):
             label.setStyleSheet(f'font-family:"{tokens.FONT_FAMILY}";font-size:{tokens.FONT_SIZE_CAPTION}px;color:{tokens.TEXT_SECONDARY};')
             row.addWidget(swatch); row.addWidget(label); period_row.addWidget(item)
             self.period_swatches[key]=swatch
+            self.period_legend_labels[key]=label
         self.period_legend.setFixedHeight(18)
         footer.addWidget(self.period_legend,0,1)
         footer.setColumnStretch(2,1)
@@ -620,48 +630,39 @@ class SchedulePanel(QFrame):
     def _fit_summary(self):
         margins = self._layout.contentsMargins()
         available = self.width() - 2 * self.frameWidth() - margins.left() - margins.right()
-        night_width = self.summary_labels['night'].fontMetrics().horizontalAdvance('夜间平均间隔')
-        if self.expanded:
-            required = max(night_width, self.summary_labels['morning_peak'].fontMetrics().horizontalAdvance('早高峰平均间隔'),
-                           *(value.fontMetrics().horizontalAdvance(value.text()) / (2 if key == 'service' else 1)
-                             for key, value in self.summary_values.items()))
-            aligned = available // 7 >= required
-        else:
-            aligned = available // 10 >= night_width
-        required = max(night_width,
-                       self.summary_labels['morning_peak'].fontMetrics().horizontalAdvance('早高峰平均间隔'),
-                       *(value.fontMetrics().horizontalAdvance(value.text()) / (2 if key == 'service' else 1)
-                         for key, value in self.summary_values.items()))
-        equal_row = not aligned and available // 7 >= required
-        aligned = aligned or equal_row
-        self._summary_layout.setHorizontalSpacing(0 if aligned else tokens.CONTROL_GAP)
-        columns = (7 if self.expanded or equal_row else 10) if aligned else 3
+        single = self.summary.get('period_layout') == 'single_peak'
+        titles = {'morning_peak': '高峰' if single else '早高峰',
+                  'evening_peak': '晚高峰', 'offpeak': '平峰', 'night': '夜间'}
+        keys = tuple(key for key in self._summary_tiles if not (single and key == 'evening_peak'))
+        for key,title in titles.items():
+            self.summary_labels[key].setText(title + '平均间隔')
+        required = max(
+            max(self.summary_labels[key].fontMetrics().horizontalAdvance(self.summary_labels[key].text()),
+                self.summary_values[key].fontMetrics().horizontalAdvance(self.summary_values[key].text()))
+            for key in keys if key != 'service')
+        equal_columns = len(keys) + 1
+        legacy_tracks = not single and not self.expanded and available // 10 >= required
+        compact = not legacy_tracks and available // equal_columns < required
+        visible = ('service','count') if compact else keys
+        columns = 10 if legacy_tracks else len(visible) + 1
+        layout = self._summary_layout
+        for key,host in self._summary_tiles.items():
+            layout.removeWidget(host)
+            host.setVisible(key in visible)
         for column in range(10):
-            self._summary_layout.setColumnStretch(column, 1 if column < columns else 0)
-        for index, host in enumerate(self._summary_tiles.values()):
-            self._summary_layout.removeWidget(host)
-            if aligned:
-                key = tuple(self._summary_tiles)[index]
-                column, span = ((0, 2) if index == 0 else (index + 1, 1)) if self.expanded or equal_row else self.SUMMARY_TRACKS[key]
-                self._summary_layout.addWidget(host, 0, column, 1, span)
-            else:
-                slot = 0 if index == 0 else index + 1
-                self._summary_layout.addWidget(host, slot // columns, slot % columns, 1, 2 if index == 0 else 1)
-        rows = 1 if aligned else ceil((len(self._summary_tiles) + 1) / columns)
-        row_height = 48 if self.expanded else 40
+            layout.setColumnStretch(column, int(column < columns))
+        layout.setHorizontalSpacing(0)
+        for index,key in enumerate(visible):
+            column,span = self.SUMMARY_TRACKS[key] if legacy_tracks else ((0,2) if index == 0 else (index+1,1))
+            layout.addWidget(self._summary_tiles[key],0,column,1,span)
         padding = 8 if self.expanded else 0
-        self._summary_layout.setContentsMargins(0, padding, 0, padding)
+        layout.setContentsMargins(0,padding,0,padding)
         service = self.summary_values['service']
-        service_width = max(1, 2 * (available - (columns - 1) * self._summary_layout.horizontalSpacing()) // columns
-                            + self._summary_layout.horizontalSpacing())
-        service_height = max(28 if self.expanded else 20, service.fontMetrics().boundingRect(
-            QRect(0, 0, service_width, 10000), Qt.TextFlag.TextWordWrap, service.text()).height())
-        service.setFixedHeight(service_height)
-        extra = max(0, service_height - (28 if self.expanded else 20))
-        self.summary_host.setFixedHeight(rows * row_height + (rows - 1) * tokens.CONTROL_GAP + 2 * padding + extra)
-        for key, title in {'morning_peak': '早高峰', 'evening_peak': '晚高峰',
-                           'offpeak': '平峰', 'night': '夜间'}.items():
-            self.summary_labels[key].setText(title + ('平均间隔' if aligned else '间隔'))
+        baseline = 28 if self.expanded else 20
+        height = max(baseline,service.fontMetrics().boundingRect(
+            QRect(0,0,max(1,2*available//columns),10000),Qt.TextFlag.TextWordWrap,service.text()).height())
+        service.setFixedHeight(height)
+        self.summary_host.setFixedHeight((48 if self.expanded else 40)+2*padding+height-baseline)
         self._fit_matrix()
 
     def _fit_group_control(self):
@@ -695,12 +696,24 @@ class SchedulePanel(QFrame):
             self._group_layout.insertWidget(0, self.group_control)
         self._fit_group_control()
 
+    def _change_cimod_direction(self, _):
+        self.set_line(self._line)
+
     def set_line(self, line):
+        from line_cimod_schedule import line_direction_data
+        if self._line is not line:
+            with QSignalBlocker(self.direction_selection):
+                self.direction_selection.select('down')
+            self._cimod_direction.sync_direction(self.direction_selection.key)
         self._line = line or {}
-        groups = self._line.get('班次') or {}
+        profile = line_direction_data(self._line)
+        self._cimod_direction.setVisible(profile is not None)
+        schedule = (profile['directions'][self.direction_selection.key]
+                    if profile is not None else self._line)
+        groups = schedule.get('班次') or {}
         if not isinstance(groups, Mapping):
             groups = {}
-        declared_groups = self._line.get('显示日组', self._line.get('日组'))
+        declared_groups = schedule.get('显示日组', schedule.get('日组'))
         candidates = declared_groups if declared_groups is not None else tuple(groups)
         visible_groups = {}
         for group in candidates:
@@ -712,12 +725,16 @@ class SchedulePanel(QFrame):
                 continue
             visible_groups[group] = visible
         self.day_groups = tuple(visible_groups)
-        prepared = self._line.get('时刻表') or {}
-        self._schedules = {
-            group: rounded_schedule_presentation(prepared[group]) if group in prepared and self.period_rules is None
-            and len(visible_groups[group]) == len(groups[group] or [])
-            else prepare_schedule(visible_groups[group], self.period_rules)
-            for group in self.day_groups}
+        prepared = schedule.get('时刻表') or {}
+        self._schedules = {}
+        for group in self.day_groups:
+            rules = period_rules_for_group(group,self.period_rules)
+            cached = prepared.get(group)
+            compatible = (cached and cached.get('period_layout','split_peak') == period_layout(rules))
+            if compatible and self.period_rules is None and len(visible_groups[group]) == len(groups[group] or []):
+                self._schedules[group] = rounded_schedule_presentation(cached)
+            else:
+                self._schedules[group] = prepare_schedule(visible_groups[group],rules)
         previous = self.current_group
         self.current_group = None
         self._rebuild_groups()
@@ -756,7 +773,12 @@ class SchedulePanel(QFrame):
 
     def _show_summary(self, summary):
         self.summary = summary
-        for key, label in self.summary_values.items():
+        single = summary.get('period_layout') == 'single_peak'
+        self.period_legend_labels['morning_peak'].setText('高峰' if single else '早高峰')
+        self.period_legend_labels['evening_peak'].parentWidget().setVisible(not single)
+        self.period_legend.setAccessibleName('时段底色图例：高峰、夜间、次日' if single else '时段底色图例：早高峰、晚高峰、夜间、次日')
+        for slot, label in self.summary_values.items():
+            key = 'peak' if single and slot == 'morning_peak' else slot
             value = ('    '.join(segment['text'].replace('–', '-') for segment in summary.get('segments', ())) or '—') if key == 'service' else summary.get(key)
             label.setText(f'{value} 班' if key == 'count' else str(value) if value not in (None, '') else '—')
             if key == 'service':
@@ -769,17 +791,20 @@ class SchedulePanel(QFrame):
             else:
                 tooltip = summary.get(f'{key}_tooltip', '')
             label.setToolTip(tooltip)
-            self.summary_labels[key].setToolTip(tooltip)
-            label.setAccessibleName(f'{self.summary_labels[key].text()}：{label.text()}')
+            self.summary_labels[slot].setToolTip(tooltip)
         # Resolve the viewport before entries derive row count, including hidden pages.
         self._layout.activate()
         self.matrix.set_entries(summary['entries'])
         self._fit_summary()
+        self._fit_footer()
+        for key,label in self.summary_values.items():
+            label.setAccessibleName(f'{self.summary_labels[key].text()}：{label.text()}')
         self._update_overflow()
         self.matrix_scroll.verticalScrollBar().setValue(0)
         self._update_display()
 
     def clear(self):
+        self._cimod_direction.hide()
         self._line = {}
         self._schedules = {}
         self.day_groups = ()

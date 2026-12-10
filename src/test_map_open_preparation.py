@@ -82,6 +82,35 @@ def test_loading_waits_for_map_and_preserves_progress_budget(qt_application):
     page.close()
 
 
+def test_opening_finishes_at_the_current_frame_while_optional_workers_run(qt_application):
+    from map_page import MapPage
+
+    class Page(QWidget):
+        failed = Signal(str)
+
+    page = Page()
+    page.query = object()
+    page.session = {}
+    page.ensure_loaded = page._prepare_hidden_layout = lambda: None
+    page.planning = NS(warming=True)
+    first_frame = [False]
+    page.canvas = NS(snapshot=NS(roads=(1,), buildings=(), routes=(), stops=()),
+        _indexes_ready=True, _vector_key=1, _revision=1, base_preparation_pending=True,
+        prepare_open_frame=lambda: first_frame[0], refit_if_unchanged=lambda: None)
+    if (source_pending := getattr(MapPage, 'map_preparation_pending', None)) is not None:
+        page.map_preparation_pending = lambda: source_pending(page)
+    gate = MapOpenPreparation(page)
+    try:
+        gate.begin()
+        gate.charts_ready = True
+        assert not gate.poll()
+        assert gate.progress(100, True) == 97
+        first_frame[0] = True
+        assert gate.poll()
+        assert gate.progress(100, True) == 99
+    finally:
+        page.close()
+
 def test_pending_geometry_and_failure_remain_in_loading(qt_application):
     class Page(QWidget):
         failed=Signal(str)

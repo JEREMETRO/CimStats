@@ -16,8 +16,10 @@ from stats_elevation import attach_card_elevation
 import stats_tokens as tokens
 from stats_typography import emphasis_font, emphasis_css, apply_emphasis_font
 from stats_icons import colored_icon
+from table_identity import FrozenIdentityColumn, install_ordinals
+from line_table_footer import LineTotalsRow
 
-HEADERS = ['公司', '制式', '线路名称', '地图 km', '折算 km', '单程时间 min',
+HEADERS = ['公司', '制式', '线路名称', '地图 km', '折算 km', '全程时间 min',
            '核定速度 km/h', '今日客流', '发班', '最大需求', '每周收入', '每周支出',
            '今日平均单班人次', '今日平均车公里人次']
 CORE_COLUMNS = {2, 7, 8, 9, 10}
@@ -246,6 +248,7 @@ class CompactFactCard(QFrame):
         '开线日期': FluentIcon.CALENDAR,
         '地图里程': FluentIcon.PIE_SINGLE,
         '单程时间': FluentIcon.HISTORY,
+        '全程时间': FluentIcon.HISTORY,
         '当日发班数': FluentIcon.BUS,
         '理论最大车辆需求数': FluentIcon.CAR,
         '今日客流': FluentIcon.PEOPLE,
@@ -439,6 +442,8 @@ class LinesPage(QWidget):
         self.line_table.verticalHeader().setDefaultSectionSize(30)
         self.line_table.verticalHeader().setMinimumSectionSize(28)
         configure_fluent_table(self.line_table, font_size=tokens.FONT_SIZE_BODY, header_font_size=tokens.FONT_SIZE_CAPTION)
+        self.ordinal_header, self.ordinal_corner = install_ordinals(self.line_table)
+        self.line_table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
         self.line_table.setObjectName('lineTable')
         table_style = (f'QTableView#lineTable {{font-family:"{tokens.FONT_FAMILY}";'
                        f'font-size:{tokens.FONT_SIZE_BODY}px;}} '
@@ -459,9 +464,18 @@ class LinesPage(QWidget):
                 action.setEnabled(False); action.setToolTip('线路身份列始终显示')
             action.toggled.connect(lambda checked, col=index: self._column_changed(col, checked))
             self.line_columns_menu.addAction(action); self.column_actions.append(action)
+        self._identity_column = FrozenIdentityColumn(
+            self.line_table, 2, delegate_factory=LineTableDelegate, header_factory=LineTableHeader,
+            tooltip_factory=ElisionOnlyTableTooltips, padding=TABLE_TEXT_PADDING,
+            on_click=lambda index: self.line_table.cellClicked.emit(index.row(), index.column()),
+        )
         self.line_table.cellClicked.connect(owner.line_clicked)
         self.line_table.itemSelectionChanged.connect(owner.line_selection_changed)
         left_layout.addWidget(self.line_table, 1)
+        self._line_totals_row = LineTotalsRow(self.line_table, TABLE_TEXT_PADDING, self.left,
+                                             delegate_factory=LineTableDelegate)
+        self.line_totals = self._line_totals_row.table
+        left_layout.addWidget(self._line_totals_row)
         self.list_footer = SelectionSummaryLabel('从列表选择线路', self.left)
         self.list_footer.setStyleSheet(f'color:{tokens.TEXT_SECONDARY};font-family:"{tokens.FONT_FAMILY}";font-size:12px;')
         list_footer_row = QHBoxLayout(); list_footer_row.setSpacing(8)
@@ -473,13 +487,13 @@ class LinesPage(QWidget):
         self.right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.right_host = QWidget()
-        self.right_host.setMinimumWidth(620)
         right = QVBoxLayout(self.right_host); right.setContentsMargins(0,0,0,0); right.setSpacing(12)
         self.detail = QFrame(); self.detail.setObjectName('lineDetailCard')
         attach_card_elevation(self.detail, radius=tokens.RADIUS_CARD)
         self.detail.setStyleSheet(f'QFrame#lineDetailCard {{background:{tokens.CARD_BG};border:1px solid {tokens.BORDER};border-radius:{tokens.RADIUS_CARD}px;}}')
         detail = QVBoxLayout(self.detail); detail.setContentsMargins(16,16,16,16); detail.setSpacing(8)
         head = QHBoxLayout(); head.setSpacing(8)
+        self._detail_heading = head
         self.detail_title = FullTextLabel('选择线路查看详情', self.detail)
         self.detail_title.setStyleSheet(f'{emphasis_css(18)}color:{tokens.TEXT_PRIMARY};')
         apply_emphasis_font(self.detail_title, 18)
@@ -513,6 +527,7 @@ class LinesPage(QWidget):
         self.schedule_motion = SurfaceMotion(self.schedule_panel)
         right.addWidget(self.schedule_panel, 1)
         self.right_scroll.setWidget(self.right_host)
+        self.right_scroll.viewport().installEventFilter(self)
         self._apply_columns(); self._update_button()
         self._content_widths = {}
         self._sizing_columns = False
@@ -585,6 +600,14 @@ class LinesPage(QWidget):
         self.right_host.layout().activate()
         self.schedule_motion.reveal()
 
+    def set_line_totals(self, cells):
+        self._line_totals_row.setVisible(cells is not None)
+        for column, cell in enumerate(cells or ()):
+            cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            self.line_totals.setItem(0, column, cell)
+        self._line_totals_row.queue_sync()
+        self._queue_content_fit()
+
     def _column_changed(self, column, checked):
         if checked: self._saved_columns.add(column)
         else: self._saved_columns.discard(column)
@@ -603,6 +626,7 @@ class LinesPage(QWidget):
         # Tail space stays blank. Interactive widths/order remain the user's
         # choices through expand, resize and visibility changes.
         self.line_table.horizontalHeader().setStretchLastSection(False)
+        self._line_totals_row.queue_sync()
 
     @Slot()
     def _queue_content_fit(self):
@@ -615,11 +639,19 @@ class LinesPage(QWidget):
         try:
             for column in range(table.columnCount()):
                 width = 42
+                if column == 2:
+                    heading_width = table.horizontalHeader().fontMetrics().horizontalAdvance(HEADERS[column])
+                    width = max(width, heading_width + TABLE_CONTENT_MARGIN)
                 for row in range(table.rowCount()):
                     item = table.item(row, column)
                     if item is not None:
                         font = item.data(Qt.ItemDataRole.FontRole) or table.font()
                         width = max(width, QFontMetrics(font).horizontalAdvance(item.text()) + TABLE_CONTENT_MARGIN)
+                if not self._line_totals_row.isHidden():
+                    total = self.line_totals.item(0, column)
+                    if total is not None:
+                        font = total.data(Qt.ItemDataRole.FontRole) or table.font()
+                        width = max(width, QFontMetrics(font).horizontalAdvance(total.text()) + TABLE_CONTENT_MARGIN)
                 self._content_widths[column] = width
                 # Keep larger user widths; visibility/sort changes never reset
                 # them. Hidden sections get the same complete-content budget.
@@ -684,13 +716,28 @@ class LinesPage(QWidget):
         self.right_scroll.setGeometry(left+12,0,max(0,self.width()-left-12),self.height())
         self.left.setGeometry(self._left_rect()); self.left.raise_()
 
+    def fit_ordinary_details(self):
+        from line_cimod_view import reflow_line_fact_grid
+
+        width = self.right_scroll.viewport().width()
+        cards = getattr(self.owner, 'fact_cards', ())
+        cards_height = reflow_line_fact_grid(self.facts_grid, cards, width, wide_at=700)
+        layout = self.detail.layout()
+        margins = layout.contentsMargins()
+        height = (margins.top() + margins.bottom() + self._detail_heading.sizeHint().height()
+                  + layout.spacing() + cards_height)
+        self.detail_motion.setFixedHeight(height)
+
     def hideEvent(self, event):
         self._animation.stop(); self.motion.finish(); self.schedule_motion.finish(); self.detail_motion.finish(); self._finish_motion()
         super().hideEvent(event)
 
     def eventFilter(self, obj, event):
-        if obj is self.left and event.type() == QEvent.Type.Resize:
-            self._fit_filters()
+        if event.type() == QEvent.Type.Resize:
+            if obj is self.left:
+                self._fit_filters()
+            elif obj is self.right_scroll.viewport():
+                self.fit_ordinary_details()
         if event.type()==QEvent.Type.KeyPress and event.key()==Qt.Key.Key_Escape and self.expanded:
             self.set_expanded(False); self.expand_button.setFocus(); return True
         if event.type()==QEvent.Type.KeyPress and event.key()==Qt.Key.Key_Escape and self.schedule_expanded:

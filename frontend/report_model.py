@@ -19,7 +19,8 @@ COMPANY_NAMES = {
     "826272703's Company": "六进公交",
     "jeremylin2005's Company": "八连交通集团",
 }
-from line_schedule import WEEKDAY_MASK, optional_integer, prepare_schedule, running_day_mask, weekly_vehicle_average
+from line_schedule import (WEEKDAY_MASK, optional_integer, period_rules_for_day, period_rules_for_group,
+                           prepare_schedule, running_day_mask, weekly_vehicle_average)
 _CSV_MODES = ["公交", "单轨列车", "地铁", "无轨电车", "有轨电车", "水上巴士"]
 MODES = [display_mode(mode) for mode in _CSV_MODES]
 DAY_GROUPS = ("周一至周四", "周五", "周六", "周日")
@@ -93,6 +94,9 @@ def display_date(value: str) -> str:
 
 
 def duration_minutes(row: dict[str, str], field_name: str = "单程时间") -> float:
+    if field_name == "单程时间" and "原生全程时间_tick" in row:
+        ticks = optional_integer(row["原生全程时间_tick"])
+        return ticks / 600_000_000 if ticks is not None and ticks > 0 else 0.0
     ticks = integer(row.get(f"{field_name}_tick", "0"))
     if ticks:
         return ticks / 10_000_000 / 60
@@ -192,7 +196,7 @@ def _schedule_groups(departures):
         if entries:
             day_groups.append(label)
             groups[label] = entries
-    schedules = {day: prepare_schedule(entries) for day, entries in groups.items()}
+    schedules = {day: prepare_schedule(entries, period_rules_for_group(day)) for day, entries in groups.items()}
     groups = {day: schedule["entries"] for day, schedule in schedules.items()}
     return day_groups, groups, schedules
 
@@ -311,6 +315,9 @@ def load_session(export_dir: Path, tag: str, catalog_dir: Path | None = None) ->
     vehicles_by_line: dict[tuple[str, str, str], list[dict]] = {}
     for raw in vehicle_rows:
         vehicles_by_line.setdefault(line_key(raw), []).append(raw)
+    from line_cimod_schedule import load_directional_line, load_directional_profiles
+    directional_lines = load_directional_profiles(export_dir)
+
     lines = []
     for raw in lines_raw:
         key = line_key(raw)
@@ -327,7 +334,8 @@ def load_session(export_dir: Path, tag: str, catalog_dir: Path | None = None) ->
         has_enabled_schedule = any(mask & WEEKDAY_MASK for mask in masks if mask is not None)
         display_groups = [day for day in day_groups if day != "未启用"
                           and (has_enabled_schedule or day == "运行日未知")]
-        today_schedule = prepare_schedule([dep for dep in deps if integer(dep.get("运行日掩码")) & day_bit])
+        today_schedule = prepare_schedule([dep for dep in deps if integer(dep.get("运行日掩码")) & day_bit],
+                                          period_rules_for_day(current))
         unknown_departures = groups.get("运行日未知", [])
         today_note = f"模拟当日{current:%Y-%m-%d}，按当天运行日掩码对应的真实班次计算；" + today_schedule["average_interval_tooltip"]
         if unknown_departures:
@@ -378,6 +386,7 @@ def load_session(export_dir: Path, tag: str, catalog_dir: Path | None = None) ->
             "站点客流": [{"站点序号": integer(x.get("站点序号")), "站点名称": x.get("站点名称", ""), "今日客流": integer(x.get("站点客流_今日")), "候车人数": integer(x.get("线路当前候车人数"))} for x in stops_by_line.get(key, [])],
             "车辆": [{"车辆编号": integer(x.get("车辆编号")), "车辆名称": x.get("车辆名称", ""), "今日客流": integer(x.get("车辆客流_今日")), "累计客流": integer(x.get("车辆客流_累计")), "下次发车": clock_minutes(x.get("下次发车", ""))} for x in vehicles_by_line.get(key, [])],
         }
+        load_directional_line(directional_lines.get(raw.get('对象ID')), line, _schedule_groups)
         lines.append(line)
 
     companies = []

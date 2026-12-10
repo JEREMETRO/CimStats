@@ -59,7 +59,7 @@ def _seed(source_hash, routing_hash, origin, destination, group, citizen, depart
 
 
 class PlanningGraph(NativeGraph):
-    def __init__(self, runtime, root, catalog, source_hash, routing_hash, routing_inputs=None):
+    def __init__(self, runtime, root, catalog, source_hash, routing_hash, routing_inputs=None, *, routing_source=None):
         super().__init__(runtime, root)
         self.root, self.catalog = root, catalog
         self.source_hash = source_hash
@@ -80,7 +80,7 @@ class PlanningGraph(NativeGraph):
                                 if len(c.GetParameters()) == 7)
         if routing_inputs is None:
             from map_planning_inputs import read_planning_inputs
-            routing_inputs = read_planning_inputs(runtime.ASM.Location)
+            routing_inputs = read_planning_inputs(runtime.ASM.Location,include_routing_service=True)
         self.planning_inputs = routing_inputs
         self.weights = routing_inputs['quality'], routing_inputs['money']
         self.group_penalty = routing_inputs['group_penalty']
@@ -94,7 +94,19 @@ class PlanningGraph(NativeGraph):
                                    and helper.GetMethod('TimedPathContains', self.flags) is not None
                                    and helper.GetMethod('RoutingOptimizationEnabled', self.flags).Invoke(None, None))
         from map_planning_inputs import read_routing_service
-        self.routing_service = read_routing_service(runtime.ASM.Location) if self.routing_active else None
+        configured_service = routing_inputs.get('routing_service')
+        self.routing_service = None
+        if self.routing_active:
+            if configured_service is None:
+                self.routing_service = read_routing_service(runtime.ASM.Location)
+            else:
+                self.routing_service = tuple(configured_service)
+        same_input_kernel = routing_hash.lower()==routing_inputs['source_sha256'].lower()
+        self.public_core_mismatch = (routing_source=='bundled_fallback' and configured_service is not None
+                                     and not same_input_kernel)
+        self.directional_timetable = False
+        self.directional_timetable_restored = False
+        self.directional_timetable_error = None
         choice_method = helper.GetMethod('RoutingChoiceVersion', self.flags) if helper is not None else None
         percent_method = helper.GetMethod('RoutingCandidatePercent', self.flags) if helper is not None else None
         if (public_choice is None or choice_method is None or percent_method is None
@@ -107,13 +119,68 @@ class PlanningGraph(NativeGraph):
         self.routing_status = dict(modifier_version=(MODIFIER_ROUTING_VERSION
                                    if routing_hash.lower()==MODIFIER_ROUTING_SHA256 else None),choice_interface=1,
                                    candidate_percent=percent, dll_sha256=routing_hash,
-                                   input_sha256=routing_inputs['source_sha256'])
+                                   input_sha256=routing_inputs['source_sha256'],
+                                   routing_service=self.routing_service,
+                                   routing_service_source='input_assembly' if configured_service is not None else 'routing_kernel',
+                                   routing_source=routing_source,same_input_kernel=same_input_kernel,
+                                   public_core_mismatch=self.public_core_mismatch,
+                                   directional_timetable=False)
         walk_version = helper.GetMethod('RoutingWalkTimingVersion',self.flags)
         self.routing_status['walk_timing_interface'] = int(walk_version.Invoke(None,None)) if walk_version else 1
         access_version = helper.GetMethod('RoutingAccessTimingVersion',self.flags)
         self.routing_status['access_timing_interface'] = int(access_version.Invoke(None,None)) if access_version else None
         self.routing_status['building_entrances_sha256'] = getattr(runtime,'planning_building_doors_sha256',None)
         self.timing = PlanningTiming(self)
+
+    def restore_timetable(self, save):
+        from cimod_timetable import has_timetable_extension, read_directional_timetables
+        if not has_timetable_extension(save):
+            return
+        helper = self.e.ASM.GetType('CIM2ArrivalMargin')
+        adapter = self.e.ASM.GetType('CIM2.Bus.BusGameAdapter')
+        version = helper.GetMethod('RoutingDirectionalTimetableVersion', self.flags)
+        restore = adapter.GetMethod('RestoreOfflineTimetables', self.flags) if adapter is not None else None
+        if (version is None or restore is None or not self.routing_active
+                or self.routing_status['access_timing_interface'] != 4 or int(version.Invoke(None, None)) != 1):
+            try:
+                self.directional_timetable = bool(read_directional_timetables(save))
+            except ValueError:
+                self.directional_timetable = True
+            self.routing_status['directional_timetable'] = self.directional_timetable
+            return
+
+        from map_name_source import read_save_map_name
+        self.directional_timetable = True
+        self.routing_status['directional_timetable'] = True
+        modifier = None
+        try:
+            map_name = read_save_map_name(save).raw_reference
+            if not map_name or self.save_clock_ticks is None:
+                raise ValueError('Original map identity or save clock is unavailable')
+            self.coverage = NativeCoverageQuery(self.e, self.root, self.catalog, field=self.field)
+            if self.coverage.manager is None or self.coverage._guarded_cells:
+                raise ValueError(self.coverage.diagnostic or 'Native stop grid is incomplete')
+            modifier = create_modifier_transit(self, self.coverage.manager)
+            modifier.set_departure(self.save_clock_ticks)
+            stream = self.S.IO.File.OpenRead(str(save))
+            try:
+                args = self._args(self.game, stream, self.S.String(map_name),
+                                  self.S.Int64(self.save_clock_ticks), None, None)
+                status = int(restore.Invoke(None, args))
+            finally:
+                stream.Dispose()
+            if status != 1:
+                raise ValueError(str(args[5] or f'Cimod timetable restore status {status}'))
+            self.routing_status['directional_timetable_interface'] = 1
+            self.routing_status['registered_timetable_line_ids'] = [int(identity) for identity in args[4]]
+            self.modifier = modifier
+            self.directional_timetable_restored = True
+        except (ValueError, self.S.Exception) as error:
+            if modifier is not None:
+                modifier.close()
+            inner = getattr(error, 'InnerException', None)
+            self.directional_timetable_error = str(inner if inner is not None else error)
+            self.routing_status['directional_timetable_error'] = self.directional_timetable_error
 
     def _identity(self, obj):
         return int(self.field(obj, 'm_objectID') or 0)
@@ -376,9 +443,10 @@ class PlanningGraph(NativeGraph):
         stop_names = {}
         def append_walk(start,end,start_kind,end_kind):
             timing = step_times[len(steps)] if step_times else {}
-            if 'native_walk_trace_fixed' in timing:
-                # V3 supplies the exact trajectory used by its native clock.
-                # Do not run a second road query with a different seed/anchor.
+            if timing.get('native_terminal_completion'):
+                steps.append(dict(kind='terminal_completion',**self._step_endpoints(start,end,start_kind,end_kind)))
+            elif 'native_walk_trace_fixed' in timing:
+                # Use the trajectory that supplied the native clock.
                 steps.append(dict(kind='walk',**self._step_endpoints(start,end,start_kind,end_kind)))
             else:
                 steps.append(self._walk_step(start,end,start_kind,end_kind,citizen,seed))
@@ -407,7 +475,7 @@ class PlanningGraph(NativeGraph):
             for step, timing in zip(steps, step_times):
                 # Saved transit contains the vehicle chain. The scorer's
                 # access estimates do not describe saved pedestrian trips.
-                if seed is not None or step['kind'] == 'ride':
+                if seed is not None or step['kind'] in ('ride','terminal_completion'):
                     step.update(timing)
         return dict(steps=steps, transfers=len(runs) - 1, transit_stop_names=list(stop_names.items()))
 
@@ -488,6 +556,14 @@ class PlanningGraph(NativeGraph):
                 result = dict(mode=mode, status='unavailable', reason='building_missing')
             elif origin_id == destination_id:
                 result = dict(mode=mode, status='unavailable', reason='same_building')
+            elif mode == 'public' and self.directional_timetable and not self.directional_timetable_restored:
+                if self.directional_timetable_error is None:
+                    result = dict(mode=mode, status='unavailable', reason='directional_timetable_unsupported')
+                else:
+                    result = dict(mode=mode, status='unavailable', reason='directional_timetable_restore_failed',
+                                  error=self.directional_timetable_error)
+            elif mode=='public' and self.public_core_mismatch:
+                result = dict(mode=mode, status='unavailable', reason='installed_modifier_incompatible')
             elif not self.routing_active:
                 result = dict(mode=mode, status='unavailable', reason='modifier_routing_unavailable')
             elif self.poisoned:
@@ -549,7 +625,9 @@ class PlanningGraph(NativeGraph):
                 step_times = ()
                 # The saved plan retains native ride segments. Future walking
                 # accesses are not serialized as a complete door-to-door path.
-                if departure is not None:
+                if (departure is not None and self.routing_service and self.routing_service[0]
+                        and not self.public_core_mismatch
+                        and (not self.directional_timetable or self.directional_timetable_restored)):
                     action, reason = self._public_action(origin, destination, entry['group'], 0)
                     if action is not None:
                         if self.modifier is None:
@@ -605,13 +683,15 @@ def worker_main(config_path):
     config = json.loads(Path(config_path).read_text(encoding='utf-8'))
     job = Path(config['job'])
     try:
-        source_hash = _digest(Path(config['save']))
+        save = Path(config['save'])
+        source_hash = _digest(save)
         if config['source_hash'] and source_hash != config['source_hash']:
             raise ValueError('Map geometry and native planning save have different identities')
         runtime, root, catalog = load_runtime(config)
         routing_assembly = Path(config.get('assembly') or Path(config['managed']) / 'Assembly-CSharp.dll')
         graph = PlanningGraph(runtime, root, catalog, source_hash, _digest(routing_assembly),
-                              routing_inputs=config.get('planning_inputs'))
+                              routing_inputs=config.get('planning_inputs'),routing_source=config.get('routing_source'))
+        graph.restore_timetable(save)
         commands = {'plan': graph.plan, 'od': graph.od, 'resident': graph.resident}
         stream = _input()
     except Exception as error:

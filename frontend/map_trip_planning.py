@@ -251,6 +251,8 @@ def _add_row(view, title, value, detail, payload, *, summary=None):
 
 def _route_text(route):
     if route.status != 'ok':
+        if getattr(route,'reason',None)=='installed_modifier_incompatible':
+            return '—', '请同步升级已安装的 Cimod'
         return '—', '不可达' if route.status == 'unreachable' else '路径暂不可用'
     value = _kilometres(route.distance_km)
     impedance = '—' if route.impedance is None else format_number(route.impedance)

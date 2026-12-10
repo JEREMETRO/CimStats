@@ -14,7 +14,8 @@ def create_modifier_transit(graph,transport):
     helper=graph.e.ASM.GetType('CIM2ArrivalMargin')
     getter=helper.GetMethod('RoutingAccessTimingVersion',graph.flags) if helper is not None else None
     if getter is not None:
-        if int(getter.Invoke(None,None))!=3:
+        from map_planning_access_v3 import ACCESS_VERSIONS
+        if int(getter.Invoke(None,None)) not in ACCESS_VERSIONS:
             raise ValueError('Unsupported Modifier access timing interface')
         from map_planning_modifier_v3 import ModifierTransitV3
         return ModifierTransitV3(graph,transport)
@@ -73,6 +74,11 @@ class ModifierTransit:
                 raise ValueError('Saved transport line chain contains a cycle')
             seen.add(identity)
             self.put(head, 'm_gameState', state)
+            if graph.directional_timetable:
+                for slot in graph.e.array_values(self.field(head, 'm_stops')):
+                    stop = self.field(slot, 'm_stop')
+                    if stop is not None and self.field(stop, 'm_gameState') is None:
+                        self.put(stop, 'm_gameState', state)
             head = self.field(head, 'm_nextLine')
         self.walk = None
         walk_version = self.methods.get('RoutingWalkTimingVersion')
@@ -283,7 +289,8 @@ class ModifierTransit:
         sampled,delivered,metrics,events,scores = (args[i] for i in range(6,11))
         return self._decode_delivered_choices(action,percent,limit,sampled,delivered,metrics,events,scores)
 
-    def _decode_delivered_choices(self,action,percent,limit,sampled,delivered,metrics,events,scores,*,decorate=None):
+    def _decode_delivered_choices(self,action,percent,limit,sampled,delivered,metrics,events,scores,*,decorate=None,
+                                  allow_terminal_completion=False):
         from map_planning_walk import delivered_events
         S = self.S
         count = len(delivered)
@@ -301,7 +308,8 @@ class ModifierTransit:
             groups = [self.field(node,'m_groupObject') for node in path]
             fare_groups = 1+sum(not S.Object.ReferenceEquals(a,b) for a,b in zip(groups,groups[1:]))
             steps,actual,arrival = delivered_events(rows,key,int(self.clock.Ticks),score,
-                                                    fare_groups,penalty,units,taste)
+                                                    fare_groups,penalty,units,taste,
+                                                    allow_terminal_completion=allow_terminal_completion)
             if decorate is not None:
                 decorate(path,steps)
             choices.append((key,TransitAlternative(path,int(score[0]),arrival,None,

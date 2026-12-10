@@ -175,3 +175,14 @@ def test_unusable_frame_span_cannot_produce_direction_time(span):
 def test_whole_line_keeps_existing_minimum_slot_rounding_and_unknown_mode_default(mode):
     helper = runtime_helpers()['recompute_runtime_line_values']
     assert helper(NativeLine(stops(2), [3300, 3300]), mode, 313061) == (6600, 6_000_000_000, 0)
+
+
+def test_line_query_prefers_saved_native_ticks_over_legacy_calculation():
+    from report_model import duration_minutes
+
+    # Real 2路 observation, where the old estimate was 15 minutes short.
+    row = {'单程时间_tick': '39000000000', '单程时间': '01:05:00',
+           '原生全程时间_tick': '48000000000'}
+    assert duration_minutes(row) == 80
+    assert duration_minutes(dict(row, 原生全程时间_tick='')) == 0
+    assert duration_minutes(dict(row, 原生全程时间_tick='0')) == 0
