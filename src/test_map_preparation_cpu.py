@@ -3,6 +3,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QRect
 from PySide6.QtGui import QImage, QPainter
 
 from map_canvas import MapCanvas, _FrameJob, _FrameSurface
@@ -17,6 +18,15 @@ def snapshot(source='a'):
 
 
 class Viewport:
+    def __init__(self):
+        self.rect = QRect()
+
+    def geometry(self):
+        return self.rect
+
+    def setGeometry(self, rect):
+        self.rect = QRect(rect)
+
     def update(self):pass
     def hide(self):pass
     def _release_gpu(self):pass
@@ -261,7 +271,7 @@ def test_accounting_owner_table_stays_small_for_long_paths_and_reuses_source_sum
     sources=((route,),)
     value=(GpuLayers(empty,empty),None,sources)
     first=retained_resources(value)
-    assert len(first)==2
+    assert set(first) == set(retained_resources(GpuLayers(empty, empty))) | {id(sources[0])}
     checkpoints=[]
     second=retained_resources(value,lambda:checkpoints.append(True),known=first)
     assert second==first and checkpoints==[]
@@ -323,9 +333,11 @@ def test_integer_saved_xyz_paths_are_counted_by_length_without_visiting_each_poi
     route=MapRoute(3,'3',3,'a','A','bus',(),(tuple((i,0,float(i)) for i in range(10000)),))
     empty=GpuScene(np.empty((0,2)),np.empty((0,4)),())
     checkpoints=[]
-    resources=retained_resources((GpuLayers(empty,empty),None,((route,),)),
+    resources_source = (route,)
+    resources=retained_resources((GpuLayers(empty,empty),None,(resources_source,)),
                                   lambda:checkpoints.append(True))
-    assert len(resources)==2 and len(checkpoints)<200
+    assert set(resources) == set(retained_resources(GpuLayers(empty, empty))) | {id(resources_source)}
+    assert len(checkpoints)<200
     assert sum(size for _,size in resources.values())>10000*100
 
 
@@ -447,7 +459,8 @@ def test_scene_cache_charges_worker_visibility_summary_without_traversing_tree(m
     checkpoints=[]
     actual=retained_resources(GpuLayers(prepared,prepared),lambda:checkpoints.append(True))
     assert sum(size for _,size in actual.values())==sum(size for _,size in baseline.values())+tree_bytes
-    assert len(actual)==1 and len(checkpoints)<3
+    assert set(actual) == (set(baseline) - {id(empty)}) | {id(prepared), id(prepared.visibility)}
+    assert len(checkpoints)<3
     cache=SceneVariantCache(byte_budget=tree_bytes//2)
     cache.put('oversize-tree',GpuLayers(prepared,prepared))
     assert not len(cache) and cache.retained_bytes==0

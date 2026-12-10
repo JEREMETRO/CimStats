@@ -250,12 +250,13 @@ def test_structured_progress_updates_estimate_without_showing_raw_json(qt_applic
     window.on_parse_log('CIM2_PROGRESS {"lines": 7}')
     assert observed == [{'lines': 7}]
     assert window.status_text == before
-    assert window.loading_overlay.percent.text() == '预计进度：17%'
+    # Report parsing occupies the first 85% of the open workflow.
+    assert window.loading_overlay.percent.text() == '预计进度：14%'
     window.on_parse_log('CIM2_PROGRESS invalid')
     assert window.status_text == before
     window._progress_predictor.actual_progress = True
     window.on_parse_log('CIM2_PROGRESS {"event":"progress","phase":"history","done":3,"total":10}')
-    assert window.loading_overlay.percent.text() == '阶段进度：17%'
+    assert window.loading_overlay.percent.text() == '阶段进度：14%'
     assert window.loading_overlay.read.text() == '当前阶段：读取历史记录：3/10'
     valid = list(observed)
     window.on_parse_log('CIM2_PROGRESS {"event":"progress","phase":"history","done":11,"total":10}')

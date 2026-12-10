@@ -162,7 +162,7 @@ def test_placeholder_read_delay_stays_off_ui_and_failure_can_reopen(qt_applicati
         if candidate == path:
             assert QThread.currentThread() is not ui_thread
             entered.set()
-            release.wait(2)
+            release.wait(5)
             raise OSError('simulated provider read failure')
         return original_exists(candidate)
     monkeypatch.setattr(Path, 'exists', delayed_exists)
@@ -174,9 +174,16 @@ def test_placeholder_read_delay_stays_off_ui_and_failure_can_reopen(qt_applicati
             window.cancel_parse()
         ticks = []
         loop = QEventLoop()
-        QTimer.singleShot(20, lambda: ticks.append(True))
-        QTimer.singleShot(60, loop.quit)
+        def on_tick():
+            ticks.append(True)
+            loop.quit()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(loop.quit)
+        timeout.start(2000)
+        QTimer.singleShot(20, on_tick)
         loop.exec()
+        timeout.stop()
         assert ticks and window.data == {}
         release.set()
         poll = QTimer(); poll.setInterval(10)

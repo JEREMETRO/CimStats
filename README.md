@@ -10,7 +10,7 @@ CimStats 是 Cities in Motion 2 的存档分析与可视化工具，帮助你了
 [![平台 Windows](https://img.shields.io/badge/平台-Windows-0078D4)](#快速上手)
 [![许可证 GPL-3.0-only](https://img.shields.io/badge/许可证-GPL--3.0--only-green)](LICENSE)
 
-当前源码正在验收 0.3.3，尚未发布。
+当前源码正在验收 0.3.4，尚未发布。
 
 ## 主要功能
 

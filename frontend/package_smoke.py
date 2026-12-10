@@ -495,15 +495,18 @@ def _exercise_map_inputs(win, page, settle, wait_until, capture):
     chosen = next(menu.line_list.item(i) for i in range(menu.line_list.count())
                   if menu.line_list.item(i).data(Qt.ItemDataRole.UserRole) in enabled)
     menu.line_list.scrollToItem(chosen); settle(50)
-    rect = menu.line_list.visualItemRect(chosen)
-    QTest.mouseClick(menu.line_list.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(rect.right()-8,rect.center().y()))
+    option = QStyleOptionViewItem(); option.initFrom(menu.line_list)
+    menu.line_list.itemDelegate().initStyleOption(option, menu.line_list.indexFromItem(chosen))
+    option.rect = menu.line_list.visualItemRect(chosen)
+    indicator = menu.line_list.style().subElementRect(
+        QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, menu.line_list)
+    assert not indicator.isEmpty(), 'building route has no checkbox indicator'
+    QTest.mouseClick(menu.line_list.viewport(), Qt.MouseButton.LeftButton, pos=indicator.center())
     settle(50)
     assert chosen.checkState() == Qt.CheckState.Checked
     assert set(page.planning_panel.state()['selected_ids']) == outside | {chosen.data(Qt.ItemDataRole.UserRole)}
     selected_one=sorted(page.planning_panel.state()['selected_ids'])
     _map_stable(page, settle, wait_until); capture('map-native-building-selected')
-    option = QStyleOptionViewItem(); option.initFrom(menu.line_list)
-    menu.line_list.itemDelegate().initStyleOption(option, menu.line_list.indexFromItem(chosen))
     option.rect = menu.line_list.visualItemRect(chosen)
     indicator = menu.line_list.style().subElementRect(
         QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, menu.line_list)

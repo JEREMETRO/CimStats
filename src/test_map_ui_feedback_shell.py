@@ -252,7 +252,6 @@ def test_labels_are_single_row_and_collisions_use_complete_save(app,tmp_path,mon
     from map_page import MapPage
     from map_model import MapRoute,MapSnapshot,MapBuilding,BuildingServiceLines
     from display_rules import display_mode
-    from report_model import display_company
     page=MapPage(QSettings(str(tmp_path/'labels.ini'),QSettings.Format.IniFormat))
     routes=tuple(MapRoute(i,name,1,owner,company,mode,(),(((0.,0.,0.),(100.,0.,0.)),))
                  for i,name,owner,company,mode in ((10,'1路','a','Alpha','bus'),
@@ -262,10 +261,9 @@ def test_labels_are_single_row_and_collisions_use_complete_save(app,tmp_path,mon
     try:
         page.set_session({'save_key':'A'});page.set_snapshot(MapSnapshot(routes=routes,buildings=(building,)))
         labels={result.id:result.label for result in page.search('路')}
-        assert labels[10]==display_company('Alpha')+display_mode('bus')+'1路'
-        assert labels[20]==display_company('Beta')+display_mode('bus')+'1路'
-        assert labels[30]==labels[40]==display_mode('bus')+'2路'
-        assert labels[50]==display_mode('tram')+'1路'
+        assert labels[10]==labels[20]=='1路'
+        assert labels[30]==labels[40]=='2路'
+        assert labels[50]==display_mode('tram')+'1号线'
         assert all('[' not in label and '\n' not in label for label in labels.values())
         assert [result.id for result in page.search('2路')]==[30,40]
         page.set_preset('planning')

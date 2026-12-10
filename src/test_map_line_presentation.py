@@ -163,6 +163,6 @@ def test_company_context_from_the_same_session_is_used_across_network_options_an
     options = query.panel_options(session)
     assert {row['id']: row['name'] for row in options['companies']} == {'a': '甲公司', 'b': '乙公司'}
     assert {row['id']: row['display_label'] for row in options['lines']} == {
-        7: '甲公司公交1路', 8: '乙公司公交1路'}
+        7: '1路', 8: '1路'}
     assert {title for title, _ in query.legend_items({'color_by': 'company'})} == {'甲公司', '乙公司'}
     assert routes[0].company_name == 'native A'
