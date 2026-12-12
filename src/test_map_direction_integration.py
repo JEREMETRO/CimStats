@@ -72,3 +72,26 @@ def test_station_count_updates_in_actual_direction_panel(direction_page):
     assert panel.information_labels['站点数'].text()=='2 站'
     panel.direction_buttons['both'].click()
     assert panel.information_labels['站点数'].text()=='3 站'
+
+
+def test_map_direction_labels_follow_the_selected_route_kind(direction_page):
+    from dataclasses import replace
+    from map_model import RouteDirection
+
+    page = direction_page
+    panel = page.single_panel
+    buttons = ('down', 'up', 'whole')
+    assert [panel.direction_buttons[key].text() for key in buttons] == ['去程', '返程', '全程']
+    assert panel.information_captions['geometry_km'].text() == '返程长度'
+    panel.direction_buttons['down'].click()
+    assert panel.information_captions['单程时间'].text() == '核定时间（去程）'
+
+    snapshot = page.query.snapshot
+    route = replace(snapshot.routes[0], direction=RouteDirection('roundtrip', 1, terminal_rule='depot_turnaround'))
+    page.set_snapshot(replace(snapshot, routes=(route,)))
+    assert page.show_route(20, page.save_token)
+    assert [panel.direction_buttons[key].text() for key in buttons] == ['下行', '上行', '双向']
+
+    page.set_snapshot(snapshot)
+    assert page.show_route(20, page.save_token)
+    assert [panel.direction_buttons[key].text() for key in buttons] == ['去程', '返程', '全程']

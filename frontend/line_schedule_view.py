@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
 from qfluentwidgets import (ComboBox, FluentIcon, IconWidget, TogglePushButton,
                             TransparentToolButton, ToolTip)
 
-from line_schedule import (PERIOD_LABELS, period_layout, period_rules_for_group, precise_departure_clock,
+from line_schedule import (PERIOD_LABELS, SCHEDULE_GROUP_DAYS, period_layout, period_rules_for_group, precise_departure_clock,
                            prepare_schedule, rounded_schedule_presentation, timetable_entry_inactive)
 import stats_tokens as tokens
 from stats_typography import ui_font
@@ -338,6 +338,7 @@ class SchedulePanel(QFrame):
         self.expanded = False
         self.day_groups = ()
         self.current_group = None
+        self._direction_day = None
         self.summary = {}
         self._line = {}
         self._schedules = {}
@@ -425,6 +426,7 @@ class SchedulePanel(QFrame):
             box = QVBoxLayout(host)
             box.setContentsMargins(0, 0, 0, 0)
             box.setSpacing(tokens.SPACE_XS)
+            box.setAlignment(Qt.AlignmentFlag.AlignTop)
             label = QLabel(title, host)
             label.setObjectName('cardLabel')
             label.setStyleSheet(
@@ -434,6 +436,7 @@ class SchedulePanel(QFrame):
             value = QLabel('—', host)
             if key == 'service':
                 value.setWordWrap(True)
+                value.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             value.setFixedHeight(20)
             value.setStyleSheet(f'{emphasis_css(tokens.FONT_SIZE_BODY)}color: {tokens.TEXT_PRIMARY};')
             apply_emphasis_font(value, tokens.FONT_SIZE_BODY)
@@ -636,15 +639,20 @@ class SchedulePanel(QFrame):
         keys = tuple(key for key in self._summary_tiles if not (single and key == 'evening_peak'))
         for key,title in titles.items():
             self.summary_labels[key].setText(title + '平均间隔')
-        required = max(
-            max(self.summary_labels[key].fontMetrics().horizontalAdvance(self.summary_labels[key].text()),
-                self.summary_values[key].fontMetrics().horizontalAdvance(self.summary_values[key].text()))
-            for key in keys if key != 'service')
-        equal_columns = len(keys) + 1
-        legacy_tracks = not single and not self.expanded and available // 10 >= required
-        compact = not legacy_tracks and available // equal_columns < required
+        metrics = self.summary_labels['evening_peak'].fontMetrics()
+        required = max(metrics.horizontalAdvance(title + '平均间隔') for title in ('早高峰', '晚高峰', '平峰', '夜间'))
+        legacy_tracks = not self.expanded and available // 10 >= required
+        compact = not legacy_tracks and available // 7 < required
         visible = ('service','count') if compact else keys
-        columns = 10 if legacy_tracks else len(visible) + 1
+        columns = 10 if legacy_tracks else 3 if compact else 7
+        if legacy_tracks:
+            tracks = self.SUMMARY_TRACKS
+        else:
+            tracks = {key: ((0, 2) if index == 0 else (index + 1, 1))
+                      for index, key in enumerate(self._summary_tiles)}
+        if single and not compact:
+            weekend = ((3, 3), (6, 2), (8, 2)) if legacy_tracks else ((3, 1), (4, 1), (5, 2))
+            tracks = dict(tracks, **dict(zip(('morning_peak', 'offpeak', 'night'), weekend)))
         layout = self._summary_layout
         for key,host in self._summary_tiles.items():
             layout.removeWidget(host)
@@ -652,8 +660,8 @@ class SchedulePanel(QFrame):
         for column in range(10):
             layout.setColumnStretch(column, int(column < columns))
         layout.setHorizontalSpacing(0)
-        for index,key in enumerate(visible):
-            column,span = self.SUMMARY_TRACKS[key] if legacy_tracks else ((0,2) if index == 0 else (index+1,1))
+        for key in visible:
+            column, span = tracks[key]
             layout.addWidget(self._summary_tiles[key],0,column,1,span)
         padding = 8 if self.expanded else 0
         layout.setContentsMargins(0,padding,0,padding)
@@ -701,12 +709,15 @@ class SchedulePanel(QFrame):
 
     def set_line(self, line):
         from line_cimod_schedule import line_direction_data
-        if self._line is not line:
+        new_line = self._line is not line
+        if new_line:
             with QSignalBlocker(self.direction_selection):
                 self.direction_selection.select('down')
             self._cimod_direction.sync_direction(self.direction_selection.key)
         self._line = line or {}
         profile = line_direction_data(self._line)
+        if new_line:
+            self._direction_day = profile.get('operating_weekday') if profile else None
         self._cimod_direction.setVisible(profile is not None)
         schedule = (profile['directions'][self.direction_selection.key]
                     if profile is not None else self._line)
@@ -740,7 +751,9 @@ class SchedulePanel(QFrame):
         self._rebuild_groups()
         self._set_schedule_available(bool(self.day_groups))
         if self.day_groups:
-            self.set_current_group(previous if previous in self.day_groups else self.day_groups[0])
+            matching_day = next((group for group in self.day_groups
+                                 if self._direction_day in SCHEDULE_GROUP_DAYS.get(group, ())), None)
+            self.set_current_group(matching_day or (previous if previous in self.day_groups else self.day_groups[0]))
         else:
             self._show_summary(prepare_schedule([], self.period_rules))
             self._clear_summary_tooltips()
@@ -762,6 +775,9 @@ class SchedulePanel(QFrame):
         if self.current_group == group:
             return
         self.current_group = group
+        days = SCHEDULE_GROUP_DAYS.get(group, ())
+        if days and self._direction_day not in days:
+            self._direction_day = days[0]
         self.group_control.blockSignals(True)
         self.group_control.setCurrentKey(group)
         self.group_control.blockSignals(False)
@@ -809,6 +825,7 @@ class SchedulePanel(QFrame):
         self._schedules = {}
         self.day_groups = ()
         self.current_group = None
+        self._direction_day = None
         self._rebuild_groups()
         self._set_schedule_available(False)
         self._show_summary(prepare_schedule([], self.period_rules))

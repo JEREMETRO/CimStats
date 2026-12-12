@@ -1,6 +1,7 @@
 """Two compact map information sections using the existing line-page values."""
 from collections.abc import Mapping
 from display_rules import display_mode
+from line_cimod_schedule import line_direction_data
 from line_query_page import line_display_value, shown
 from line_names import line_query_name
 from map_service_time import operating_time_text, session_line
@@ -32,11 +33,21 @@ _PASSENGER_FIELDS = (
 )
 
 
-def line_information(session, route_id, *, direction_metrics=None, route=None):
+def direction_labels(route, *, native=False):
+    direction = getattr(route, 'direction', None)
+    if (not native and getattr(direction, 'kind', None) == 'roundtrip'
+            and direction.terminal_rule != 'depot_turnaround'):
+        return {'down': '去程', 'up': '返程', 'whole': '全程'}
+    return {'down': '下行', 'up': '上行', 'whole': '双向'}
+
+
+def line_information(session, route_id, *, direction_metrics=None, route=None, sidebar=False):
     """Resolve a unique stable object ID, preserving the line page's missing rules."""
     line = session_line(session, route_id)
     if line is None:
         return None
+    profile = line_direction_data(line) if sidebar else None
+    labels = direction_labels(route, native=profile is not None) if sidebar else None
     lines = (session or {}).get('lines', ())
     def metric(key):
         return (direction_metrics.get(key) if isinstance(direction_metrics, Mapping)
@@ -44,17 +55,27 @@ def line_information(session, route_id, *, direction_metrics=None, route=None):
     direction = metric('effective_direction') if direction_metrics is not None else 'whole'
     if direction not in ('up', 'down', 'whole'):
         raise ValueError('Unknown information direction')
-    suffix = {'up':'上行','down':'下行','whole':'全线'}[direction]
+    suffix = (labels[direction] if labels and (direction != 'whole' or labels['whole'] == '全程')
+              else {'up': '上行', 'down': '下行', 'whole': '全线'}[direction])
 
     def rows(fields):
         result=[]
         for key,title,unit in fields:
+            if profile and key == '线路车库':
+                result.extend((name, name + '：', shown(depot)) for name, depot in
+                              zip(('主站车库', '副站车库'), profile['depots']))
+                continue
             if key == '地图里程' and direction != 'whole':
                 continue
             if key == '运营时间':
                 result.append((key, title, operating_time_text(session, route_id, route=route)))
                 continue
             value = line_display_value(line, key, lines)
+            if profile and key in ('当日发班数', '平均间隔'):
+                # A full-route view uses the timetable's main-depot direction by default.
+                value = profile['directions']['up' if direction == 'up' else 'down'].get(key)
+                if key == '当日发班数':
+                    title = '当日发班数（单边）'
             if key == '站点数' and direction != 'whole':
                 title = suffix+'站点数'
                 value = metric('station_count')
@@ -67,6 +88,7 @@ def line_information(session, route_id, *, direction_metrics=None, route=None):
 
     return {
         'direction': direction,
+        'direction_labels': labels,
         'identity': dict(id=route_id, name=line_query_name(line, lines),
                          mode=display_mode(line.get('运输制式', '')),
                          company_name=display_company(line.get('公司名称', '')),

@@ -1356,12 +1356,15 @@ class MainWindow(FluentMainWindow):
         self.lines_page.set_map_target(identity,self.map_page.save_token)
         display_name = line_query_name(line, self.data.get('lines', ()))
         self.detail_title.setText(f"{display_name} · {line['公司名称']}")
+        directional = line_direction_data(line) is not None
+        departures = (('当日发班数（单边）', None) if directional else
+                      ('当日发班数', shown(line_display_value(line, '当日发班数'), '班')))
         facts = [
             (("线路车库", line.get("线路车库")), None),
             (("开线日期", line.get("开线日期")), ("最近改线日期", line.get("最近改线日期"))),
             (("地图里程", shown(line_display_value(line, "地图里程"), "km")), ("站点数", shown(line_display_value(line, "站点数"), "站"))),
             (("全程时间", shown(line.get("单程时间"), "min")), ("核定速度", shown(line_display_value(line, "核定速度"), "km/h"))),
-            (("当日发班数", shown(line_display_value(line, "当日发班数"), "班")), ("平均间隔", line.get("平均间隔"))),
+            (departures, ('平均间隔', None if directional else line.get('平均间隔'))),
             (("理论最大车辆需求数", shown(line.get("理论最大车辆需求数"), "辆")), ("平均车辆需求数", shown(line.get("平均车辆需求数"), "辆"))),
             (("今日客流", shown(line.get("今日客流"), "人次")), ("平均客流", shown(line.get("平均客流"), "人次"))),
             (("今日平均单班人次", line_display_value(line, "今日平均单班人次")), ("今日平均车公里人次", line_display_value(line, "今日平均车公里人次"))),
@@ -1383,7 +1386,7 @@ class MainWindow(FluentMainWindow):
             elif index == 6:
                 tooltip = '自开线以来的日均客流'
             card = (create_direction_fact_card(line, primary, alternate)
-                    if index == 0 and line_direction_data(line) is not None
+                    if index == 0 and directional
                     else CompactFactCard(primary, alternate, tooltip=tooltip))
             if index == 4:
                 card.setToolTip('')
@@ -1398,7 +1401,7 @@ class MainWindow(FluentMainWindow):
             action.toggled.connect(card.setVisible)
             self.fact_menu.addAction(action)
         self.schedule_panel.set_line(line)
-        bind_direction_fact_cards(line, (self.fact_cards[2], self.fact_cards[3]),
+        bind_direction_fact_cards(line, self.fact_cards[2:5],
                                   self.schedule_panel.direction_selection)
         self.lines_page.fit_ordinary_details()
         self.lines_page.list_footer.setText(f"共 {len(self.data.get('lines', []))} 条线路    选中：{display_name}")

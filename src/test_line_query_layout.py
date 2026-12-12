@@ -184,6 +184,53 @@ def test_unknown_running_day_does_not_display_confirmed_count_as_total(lines_win
     assert line['当日发班数'] == 0
 
 
+def test_dual_depot_facts_share_header_alignment_and_the_native_timetable(qt_application, monkeypatch, tmp_path):
+    from datetime import date
+    from PySide6.QtCore import QPoint
+    from line_cimod_schedule import load_directional_line
+    from line_schedule import MINUTE_TICKS
+    from report_model import _schedule_groups
+
+    monkeypatch.setattr(desktop_app, 'QSettings', lambda *a: QSettings(str(tmp_path/'dual.ini'), QSettings.Format.IniFormat))
+    monkeypatch.setattr(desktop_app.MainWindow, 'check_install', lambda self: None)
+    window = desktop_app.MainWindow()
+    line = {'公司名称': '甲公司', '线路名称': '7路', '对象ID': 32, '运输制式': '公交', '今日客流': 10}
+    profile = {'split': 3, 'native_stop_ids': (10, 11, 12, 20, 21, 22),
+               'depots': [{'name': '东库', 'number': 1}, {'name': '西库', 'number': 2}],
+               'directions': {}}
+    for side, minutes in (('down', (360, 400)), ('up', (300, 320, 340))):
+        rows = [(minute * MINUTE_TICKS, 1, 0, 0) for minute in minutes]
+        week = [[], rows, rows, rows, rows, [], rows] if side == 'down' else [[], rows, rows[:1], rows, rows[:1], [], rows]
+        profile['directions'][side] = dict(week=week, map_length=1024000, station_count=2,
+                                            duration_ticks=12 * MINUTE_TICKS)
+    load_directional_line(profile, line, _schedule_groups, operating_date=date(2013, 7, 3))
+    window.resize(960, 680)
+    window.show()
+    window.navigate(2)
+    try:
+        window.show_line(line)
+        qt_application.processEvents()
+        cards = window.fact_cards
+        assert cards[4].label.text() == '当日发班数（单边）'
+        assert cards[4].value.text() == window.schedule_panel.count_label.text() == '2 班'
+        assert cards[4].note_value.text() == '40m0s'
+        assert len({card.label.mapTo(card, QPoint()).y() for card in cards}) == 1
+        assert len({card.value.mapTo(card, QPoint()).y() for card in cards[1:]}) == 1
+        assert len({card.note_label.mapTo(card, QPoint()).y() for card in cards[1:]}) == 1
+        assert all(card.label.fontMetrics().horizontalAdvance(card.label.text()) <= card.label.width() for card in cards)
+
+        cards[3].direction_selector._buttons['up'].click()
+        qt_application.processEvents()
+        assert window.schedule_panel.current_group == '周三'
+        assert cards[4].value.text() == window.schedule_panel.count_label.text() == '3 班'
+        assert cards[4].note_value.text() == '20m0s'
+
+        window.schedule_panel.set_current_group('周六')
+        assert cards[4].value.text() == '3 班'  # Still the simulated day.
+    finally:
+        window.close()
+
+
 def test_unknown_source_values_keep_real_zero_distinct(lines_window):
     from line_query_page import line_display_value
     w = lines_window

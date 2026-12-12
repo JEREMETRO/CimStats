@@ -250,6 +250,7 @@ class CompactFactCard(QFrame):
         '单程时间': FluentIcon.HISTORY,
         '全程时间': FluentIcon.HISTORY,
         '当日发班数': FluentIcon.BUS,
+        '当日发班数（单边）': FluentIcon.BUS,
         '理论最大车辆需求数': FluentIcon.CAR,
         '今日客流': FluentIcon.PEOPLE,
         '今日平均单班人次': FluentIcon.PIE_SINGLE,
@@ -263,15 +264,16 @@ class CompactFactCard(QFrame):
         self.setFixedHeight(86)
         self.setMinimumWidth(0)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 6, 12, 6)
-        layout.setSpacing(4)
+        layout.setContentsMargins(12, 4, 12, 4)
+        layout.setSpacing(0)
         self.header_host = QWidget(self)
-        self.header_host.setFixedHeight(18)
+        self.header_host.setFixedHeight(28)
         header_row = QHBoxLayout(self.header_host); header_row.setContentsMargins(0,0,0,0); header_row.setSpacing(6)
         self.icon = IconWidget(self.header_host); self.icon.setFixedSize(18,18)
         self.icon.setIcon(colored_icon(self.ICONS.get(primary[0],FluentIcon.PIE_SINGLE), tokens.DATA_COMPANY_COLORS[0]))
         self.label = FullTextLabel(str(primary[0]), self.header_host)
-        header_row.addWidget(self.icon); header_row.addWidget(self.label,1)
+        header_row.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_row.addWidget(self.label, 1, Qt.AlignmentFlag.AlignVCenter)
         self.label.setStyleSheet(f'color:{tokens.TEXT_SECONDARY};font-family:"{tokens.FONT_FAMILY}";font-size:{tokens.FONT_SIZE_CAPTION}px;')
         garage = primary[0] == '线路车库' and not alternate
         date = primary[0] == '开线日期'
@@ -292,7 +294,7 @@ class CompactFactCard(QFrame):
         self.note_label.setStyleSheet(f'color:{tokens.TEXT_SECONDARY};font-family:"{tokens.FONT_FAMILY}";font-size:{tokens.FONT_SIZE_CAPTION}px;')
         self.note_value = FullTextLabel(shown(alternate[1]) if alternate else '', self)
         self.note_value.setStyleSheet(f'color:{tokens.TEXT_SECONDARY};font-family:"{tokens.FONT_FAMILY}";font-size:{tokens.FONT_SIZE_CAPTION}px;')
-        self.label.setFixedHeight(18); self.value.setFixedHeight(50 if garage else 28)
+        self.label.setFixedHeight(18); self.value.setFixedHeight(48 if garage else 28)
         self.note_label.setFixedHeight(18); self.note_value.setFixedHeight(18)
         self.note_value.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         note = QHBoxLayout(); note.setSpacing(8)
@@ -305,6 +307,7 @@ class CompactFactCard(QFrame):
             self.note_label.hide(); self.note_value.hide()
             self.note_label.setFixedSize(0,0); self.note_value.setFixedSize(0,0)
         else:
+            layout.addSpacing(2)
             layout.addLayout(note)
         self.value.setText(shown(primary[1]))
         self.value.setAccessibleName(shown(primary[1]))

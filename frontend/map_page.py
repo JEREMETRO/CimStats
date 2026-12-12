@@ -1029,7 +1029,7 @@ class MapPage(QWidget):
             self.single_panel.set_state(dict(self.presets.state('single')['query'],selected_route_id=identity))
             self.single_panel.set_route(route,facts,
                 metrics.operating_km if metrics else None,metrics.deadhead_km if metrics else None,
-                information=line_information(self.session,identity,direction_metrics=metrics,route=route))
+                information=line_information(self.session,identity,direction_metrics=metrics,route=route,sidebar=True))
         else:
             self.planning_panel.set_state(self.presets.state('planning')['query'])
 

@@ -33,6 +33,25 @@ def test_schedule_panel_is_available_to_line_page():
     assert importlib.util.find_spec('line_schedule_view'), 'SchedulePanel is not implemented'
 
 
+@pytest.mark.parametrize('width, expanded', [(420, False), (610, False), (904, False), (904, True)])
+def test_daily_departures_anchor_matches_weekday_weekend_and_split_service(panel, qt_application, width, expanded):
+    panel.resize(width, 570)
+    panel.set_expanded(expanded)
+    panel.set_line({'班次': {
+        '周五': [{'time': time} for time in ('07:30', '07:45', '08:00')],
+        '周六': [{'time': time} for time in ('07:30', '08:00', '17:00', '17:30')],
+    }})
+    qt_application.processEvents()
+    count = panel.summary_values['count']
+    title = panel.summary_labels['count']
+    first = count.mapTo(panel, QPoint()), title.mapTo(panel, QPoint())
+    assert count.text() == '3 班'
+    panel.set_current_group('周六')
+    qt_application.processEvents()
+    assert count.text() == '4 班'
+    assert (count.mapTo(panel, QPoint()), title.mapTo(panel, QPoint())) == first
+
+
 def test_legacy_prepared_schedule_refreshes_labels_but_preserves_unknown_periods(panel):
     from line_schedule import prepare_schedule
 

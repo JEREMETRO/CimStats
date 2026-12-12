@@ -57,7 +57,7 @@ def test_cimod_save_partitions_preserve_over_midnight_and_equal_time_rows(tmp_pa
 def test_dual_line_daily_totals_use_the_same_passenger_departures_as_both_direction_tabs():
     minute = MINUTE_TICKS
     monday_down = [[20 * minute, 1, 0, 0], [20 * minute, 1, 0, 1]]
-    monday_up = [[15 * minute, 1, 0, 0], [DAY + minute, 1, 0, 0]]
+    monday_up = [[15 * minute, 1, 0, 0], [25 * minute, 1, 0, 0], [DAY + minute, 1, 0, 0]]
     profile = {
         'split': 3, 'native_stop_ids': (10, 11, 12, 20, 21, 22),
         'depots': [{'name': '甲站', 'number': 1}, {'name': '乙站', 'number': 2}],
@@ -72,13 +72,15 @@ def test_dual_line_daily_totals_use_the_same_passenger_departures_as_both_direct
     line = {'公司名称': '甲公司', '运输制式': '公交', '今日客流': 24, '当日发班数': 99,
             '理论最大车辆需求数': 90, '平均车辆需求数': 60}
     load_directional_line(profile, line, _schedule_groups, operating_date=date(2013, 7, 1))
-    assert line['当日发班数'] == line['已确认当日发班数'] == 4
-    assert line['行车总时间'] == 60
-    assert line['行车总里程'] == 12
-    assert line['今日平均单班人次'] == 6
+    assert line['当日发班数'] == line['已确认当日发班数'] == 5
+    assert line['行车总时间'] == 78
+    assert line['行车总里程'] == 16
+    assert line['今日平均单班人次'] == 4.8
     assert line['理论最大车辆需求数'] == 3
     assert line['平均车辆需求数'] == .5
-    assert [branch['时刻表']['周一']['count'] for branch in line['原生分向班表']['directions'].values()] == [2, 2]
+    directions = line['原生分向班表']['directions']
+    assert [branch['当日发班数'] for branch in directions.values()] == [2, 3]
+    assert [branch['时刻表']['周一']['count'] for branch in directions.values()] == [2, 3]
 
 
 def test_cimod_fleet_releases_a_vehicle_before_simultaneous_checkout_across_week_boundary():

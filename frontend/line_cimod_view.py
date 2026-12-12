@@ -1,6 +1,6 @@
 """Shared controls for authoritative dual-depot line details."""
 
-from PySide6.QtCore import QObject, QSignalBlocker, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel
 
 from line_cimod_schedule import line_direction_data
@@ -22,13 +22,15 @@ class DirectionSelection(QObject):
 
 
 class DirectionSelector(FluentSegmentedControl):
-    directionApplied = Signal(str)
-
-    def __init__(self, selection, parent, name):
+    def __init__(self, selection, parent, name, *, in_card=False):
         super().__init__(parent, compact=True, dense=True)
         self.setAccessibleName(name)
         self.addItem('down', '下行')
         self.addItem('up', '上行')
+        if in_card:
+            for button in self._buttons.values():
+                button.setFixedWidth(max(48, button.fontMetrics().horizontalAdvance(button.text()) + 22))
+            self.setFixedWidth(sum(button.width() for button in self._buttons.values()) + 2)
         self.sync_direction(selection.key)
         self.currentKeyChanged.connect(selection.select)
         selection.changed.connect(self.sync_direction)
@@ -36,7 +38,6 @@ class DirectionSelector(FluentSegmentedControl):
     def sync_direction(self, key):
         with QSignalBlocker(self):
             self.setCurrentKey(key)
-        self.directionApplied.emit(key)
 
 
 class _DepotLabel(FullTextLabel):
@@ -60,7 +61,6 @@ def create_direction_fact_card(line, primary, alternate):
         layout = card.layout()
         layout.removeWidget(card.value)
         card.value.hide()
-        layout.setSpacing(2)
         for title, depot in zip(('主站', '副站'), profile['depots']):
             row = QHBoxLayout()
             row.setSpacing(8)
@@ -69,7 +69,7 @@ def create_direction_fact_card(line, primary, alternate):
             name = _DepotLabel(depot, line.get('公司名称', ''), card)
             name.setFont(card.value.font())
             name.setStyleSheet(card.value.styleSheet())
-            name.setFixedHeight(23)
+            name.setFixedHeight(24)
             row.addWidget(caption)
             row.addWidget(name, 1)
             layout.addLayout(row)
@@ -78,55 +78,35 @@ def create_direction_fact_card(line, primary, alternate):
     return card
 
 
-def bind_direction_fact_cards(line, cards, selection, *, distance=shown, duration=shown):
+def bind_direction_fact_cards(line, cards, selection):
     profile = line_direction_data(line)
     if profile is None:
         return
-    for index, card in enumerate(cards):
+    for card in cards:
         title = card.label.text()
         note_title = card.note_label.text()
-        selector = DirectionSelector(selection, card, f'{title}方向')
-        card.header_host.layout().setSpacing(3)
-        card.header_host.layout().addWidget(selector)
-        card.direction_selector = selector
+        if title in ('地图里程', '全程时间'):
+            card.direction_selector = DirectionSelector(selection, card, f'{title}方向', in_card=True)
+            card.header_host.layout().addWidget(card.direction_selector, 0, Qt.AlignmentFlag.AlignRight)
 
-        def render(side, card=card, selector=selector, title=title, note_title=note_title, index=index):
-            if not card._direction_metrics_visible:
-                return
+        def render(side, card=card, title=title, note_title=note_title):
             facts = profile['directions'][side]
-            if index == 0:
-                value = distance(facts['地图里程'], 'km')
+            if title == '地图里程':
+                value = shown(facts['地图里程'], 'km')
                 note = shown(facts['站点数'], '站')
+            elif title == '全程时间':
+                value = shown(facts['单程时间'], 'min')
+                note = shown(facts['核定速度'], 'km/h')
             else:
-                value = duration(facts['单程时间'], 'min')
-                note = distance(facts['核定速度'], 'km/h')
-            card.label.setText(title)
+                value = shown(facts.get('当日发班数'), '班')
+                note = shown(facts.get('平均间隔'))
             card.value.setText(value)
-            card.value.setAccessibleName(value)
-            card.note_label.setText(note_title)
-            card.note_label.setFixedWidth(card.note_label.fontMetrics().horizontalAdvance(note_title))
             card.note_value.setText(note)
-            card.setAccessibleName(f'{selector.currentText()} {title} {value} {note_title} {note}')
+            card.setAccessibleName(f'{"下行" if side == "down" else "上行"} {title} {value} {note_title} {note}')
 
-        selector.directionApplied.connect(render)
-        card.refresh_direction_metrics = lambda render=render: render(selection.key)
-        configure_direction_fact_control(card, True)
-
-
-def configure_direction_fact_control(card, visible):
-    picker = getattr(card, 'direction_selector', None)
-    if picker is None:
-        return False
-    card._direction_metrics_visible = visible
-    picker.setVisible(visible)
-    card.header_host.setFixedHeight(picker.height() if visible else 18)
-    if visible:
-        card.layout().setSpacing(2)
-        card.value.setFixedHeight(23)
-        card.note_label.setFixedHeight(16)
-        card.note_value.setFixedHeight(16)
-        card.refresh_direction_metrics()
-    return visible
+        connection = selection.changed.connect(render)
+        card.destroyed.connect(lambda _=None, connection=connection: QObject.disconnect(connection))
+        render(selection.key)
 
 
 def reflow_line_fact_grid(grid, cards, available, *, wide_at):

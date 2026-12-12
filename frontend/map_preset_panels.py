@@ -548,8 +548,11 @@ class SingleLinePanel(_PresetPanel):
         self.route_identity.setText(str(_field(identity,'company_name',_field(route, 'company_name', '')) or ''))
         roundtrip = _field(_field(route, 'direction'), 'kind') == 'roundtrip'
         direction = self._state['direction'] if roundtrip else 'whole'
-        suffix = {'up':'上行','down':'下行','whole':'全线'}[direction]
-        for button in self._direction.buttons.values(): button.setEnabled(roundtrip)
+        labels = _field(self._information, 'direction_labels') or {'up': '上行', 'down': '下行', 'whole': '双向'}
+        suffix = '全线' if direction == 'whole' and labels[direction] == '双向' else labels[direction]
+        for key, button in self._direction.buttons.items():
+            button.setText(labels[key])
+            button.setEnabled(roundtrip)
         self._direction.set_value(self._state['direction'])
         self._direction.setVisible(roundtrip)
         self.deadhead_check.setEnabled(bool(_field(route, 'depot_paths', ())))

@@ -54,7 +54,9 @@ def load_directional_line(profile, line, schedule_groups, *, operating_date=None
     company = line['公司名称']
     mode = line['运输制式']
     depots = tuple(format_garage(company, mode, depot['name'] or depot['number']) for depot in profile['depots'])
+    day = (operating_date.weekday() + 1) % 7 if operating_date is not None else None
     directions = {}
+    intervals = []
     for side, data in profile['directions'].items():
         days, groups, prepared = schedule_groups(_entries(data['week']))
         length = data['map_length']
@@ -67,15 +69,19 @@ def load_directional_line(profile, line, schedule_groups, *, operating_date=None
             '核定速度': km * 60 / minutes if km is not None and minutes else None,
             'week': data['week'],
         }
+        if day is not None:
+            daily_rows = data['week'][day]
+            gaps = [right[0] - left[0] for left, right in zip(daily_rows, daily_rows[1:])
+                    if right[0] - left[0] < STOP_GAP_TICKS]
+            mean = sum(gaps) / len(gaps) / MINUTE_TICKS if gaps else None
+            directions[side].update(当日发班数=len(daily_rows), 平均间隔=interval_text(mean))
+            intervals.extend(gaps)
     line['原生分向班表'] = dict(depots=depots, directions=directions, split=profile['split'],
-                                  native_stop_ids=profile['native_stop_ids'], saved_ids=profile.get('saved_ids', profile['native_stop_ids']))
-    if operating_date is not None:
-        day = (operating_date.weekday() + 1) % 7
-        daily = [facts['week'][day] for facts in directions.values()]
-        counts = [(len(rows), facts) for rows, facts in zip(daily, directions.values())]
+                                  native_stop_ids=profile['native_stop_ids'], saved_ids=profile.get('saved_ids', profile['native_stop_ids']),
+                                  operating_weekday=day)
+    if day is not None:
+        counts = [(facts['当日发班数'], facts) for facts in directions.values()]
         count = sum(n for n, _ in counts)
-        intervals = [right[0] - left[0] for rows in daily for left, right in zip(rows, rows[1:])
-                     if right[0] - left[0] < STOP_GAP_TICKS]
         mean_interval = sum(intervals) / len(intervals) / MINUTE_TICKS if intervals else None
         passenger = line['今日客流']
         totals = {}

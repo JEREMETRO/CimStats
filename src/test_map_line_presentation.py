@@ -67,6 +67,21 @@ def test_map_departures_caption_is_plain_without_a_plan_qualifier():
     assert rows['当日发班数']==('当日发班','0 班')
 
 
+@pytest.mark.parametrize('direction,expected', [('down','0 班'), ('up','8 班'), ('whole','0 班')])
+def test_single_map_sidebar_shows_both_depots_and_only_one_direction_count(direction, expected):
+    from map_line_presentation import line_information
+
+    line = {'对象ID': 2, '线路车库': '东库', '当日发班数': 8, '原生分向班表': {
+        'depots': ('东库', '西库'),
+        'directions': {'down': {'当日发班数': 0}, 'up': {'当日发班数': 8}},
+    }}
+    result = line_information({'lines': [line]}, 2, direction_metrics={'effective_direction': direction}, sidebar=True)
+    rows = {key: (label, text) for _, _, fields in result['sections'] for key, label, text in fields}
+    assert list(rows)[1:3] == ['主站车库', '副站车库']
+    assert rows['主站车库'] == ('主站车库：', '东库') and rows['副站车库'] == ('副站车库：', '西库')
+    assert rows['当日发班数'] == ('当日发班数（单边）', expected)
+
+
 @pytest.mark.parametrize('direction,duration,speed,label',[
     ('up',23.9115,21.34,'上行'),('down',23.411,23.09,'下行'),('whole',47.3225,22.201,'全线')])
 def test_direction_information_uses_arrival_duration_and_speed_without_halving_full_facts(direction,duration,speed,label):

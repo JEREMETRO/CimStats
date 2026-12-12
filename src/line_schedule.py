@@ -18,6 +18,11 @@ DAY_TICKS = 86400 * TICKS_PER_SECOND
 OPERATING_DAY_START = 5 * 3600 * TICKS_PER_SECOND
 STOP_GAP_TICKS = 180 * 60 * TICKS_PER_SECOND
 WEEKDAY_MASK = 0x7F
+SCHEDULE_GROUP_DAYS = {
+    '周一至周四': (1, 2, 3, 4), '周二至周四': (2, 3, 4),
+    '周一': (1,), '周二': (2,), '周三': (3,), '周四': (4,),
+    '周五': (5,), '周六': (6,), '周日': (0,),
+}
 
 from schedule_periods import (PERIOD_RULES, PERIOD_LABELS, period_rules_for_day,
                               period_rules_for_group, period_layout)

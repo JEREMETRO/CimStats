@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 import re
 from map_model import RouteService, ServiceTimetable
-from line_schedule import optional_integer, running_day_mask
+from line_schedule import SCHEDULE_GROUP_DAYS, optional_integer, running_day_mask
 
 DAY_TICKS = 864_000_000_000
 
@@ -173,10 +173,6 @@ def route_operates(session, route_id, start: datetime, end: datetime | None = No
     return True if any(r is True for r in results) else None
 
 
-_QUERY_DAYS = {'周一至周四': (1,2,3,4), '周二至周四': (2,3,4), '周一': (1,), '周二': (2,),
-               '周三': (3,), '周四': (4,), '周五': (5,), '周六': (6,), '周日': (0,)}
-
-
 def _group_operating_times(values):
     """Merge equal summaries while retaining complete weekday ranges."""
     if len(set(values)) == 1:
@@ -206,13 +202,13 @@ def _saved_query_operating_time(line):
     independently calculated native-template endpoints.
     """
     schedules = (line or {}).get('时刻表')
-    if not isinstance(schedules, dict) or not any(day in schedules for day in _QUERY_DAYS):
+    if not isinstance(schedules, dict) or not any(day in schedules for day in SCHEDULE_GROUP_DAYS):
         return None
     if line.get('运行日未知班次'):
         return '—'
     values = [None]*7
     for group in line.get('日组', schedules):
-        if group not in _QUERY_DAYS:continue
+        if group not in SCHEDULE_GROUP_DAYS:continue
         schedule = schedules.get(group)
         if not isinstance(schedule, dict) or schedule.get('data_complete') is not True:
             return '—'
@@ -225,7 +221,7 @@ def _saved_query_operating_time(line):
         if not value:
             if schedule.get('count') != 0:return '—'
             value = '停运'
-        for day in _QUERY_DAYS[group]:values[day] = value
+        for day in SCHEDULE_GROUP_DAYS[group]:values[day] = value
     return '—' if any(value is None for value in values) else _group_operating_times(values)
 
 
