@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from cimod_timetable import export_line_directional, read_directional_timetables
 from parse_events import ProgressReporter
-from line_duration import vehicle_duration_ticks
+from line_duration import frame_duration_from_time_speed, vehicle_duration_ticks
 
 import clr
 import System
@@ -689,6 +689,42 @@ def saved_line_duration(line):
     return int(value) if value is not None else None
 
 
+def saved_rule_frame_duration(root):
+    rules = field(field(root, 'm_rulesetManagerData'), 'm_ruleset')
+    if rules is None:
+        return 0
+    apply = rules.GetType().GetMethod('ApplyValue', FLAGS)
+    arguments = System.Array[System.Object]([System.String('general'), System.String('time-speed')])
+    return frame_duration_from_time_speed(int(apply.Invoke(rules, arguments)))
+
+
+def directional_duty_times(line, slots, split, frame_span):
+    """Use the native distances, depot checkout leads and destination dwell."""
+    parameters = VEHICLE_TYPE_PARAMS.get(line_mode(line))
+    departure = field(line, 'm_departureOffset')
+    calculator = line.GetType().GetMethod('CalculateSegmentLength', FLAGS)
+    if parameters is None or departure is None or calculator is None or frame_span <= 0:
+        return None
+    speed, dwell = parameters
+    if any(field(slot, 'm_pathDirty') is not False or not array_values(field(slot, 'm_path'))
+           for slot in slots):
+        return None
+    distances = tuple(int(calculator.Invoke(line, [System.Int32(i)])) for i in range(len(slots)))
+    calls = tuple(False if i in (0, split) else can_stop_here_serialized(field(slot, 'm_stop'))
+                  for i, slot in enumerate(slots))
+    if any(call is None for call in calls):
+        return None
+    occupied = tuple(
+        sum(vehicle_duration_ticks(distances[i], speed, dwell, int(i + 1 < end and calls[i + 1]), frame_span)
+            for i in range(start, end))
+        for start, end in ((0, split), (split, len(slots))))
+    # CIM2_BusLeadNative uses the first leg, one dwell, and the game's
+    # distance correction when the first destination is a passenger stop.
+    up_lead = vehicle_duration_ticks(distances[split] + ((dwell << 12) if calls[split + 1] else 0),
+                                     speed, dwell, 1, frame_span)
+    return ((int(departure), occupied[0]), (up_lead, occupied[1]))
+
+
 def export_native_line_facts():
     """Refresh just the static native facts in a legacy analysis archive."""
     from stats_identity import save_fingerprint
@@ -696,6 +732,7 @@ def export_native_line_facts():
     source_digest = save_fingerprint(SAVE)
     root, _ = load_root()
     directional_timetables = saved_directional_timetables()
+    frame_span = saved_rule_frame_duration(root) if directional_timetables else 0
     transport = field(root, "m_transportManagerData")
     line = field(transport, "m_firstLine")
     rows = {}
@@ -705,7 +742,8 @@ def export_native_line_facts():
             raise ValueError("Line list contains a repeated native object ID")
         directional = export_line_directional(directional_timetables, line, field, array_values,
                                               can_stop_here_serialized,
-                                              same_object=System.Object.ReferenceEquals)
+                                              same_object=System.Object.ReferenceEquals,
+                                              duty_times=lambda line, slots, split: directional_duty_times(line, slots, split, frame_span))
         rows[identity] = {"duration_ticks": saved_line_duration(line), "directional": directional}
         line = field(line, "m_nextLine")
     if len(rows) != int(field(transport, "m_lineCount") or 0):
@@ -817,6 +855,7 @@ def main():
             row[f"车辆总数_{mode}"] = known.get(mode, 0)
 
     directional_timetables = saved_directional_timetables()
+    frame_span = saved_rule_frame_duration(root) if directional_timetables else 0
     directional_rows = {}
     line_rows = []
     vehicle_rows = []
@@ -857,7 +896,8 @@ def main():
             runtime_top = int(field(line, "m_vehiclesNeededTop") or 0)
         directional = export_line_directional(directional_timetables, line, field, array_values,
                                               can_stop_here_serialized,
-                                              same_object=System.Object.ReferenceEquals)
+                                              same_object=System.Object.ReferenceEquals,
+                                              duty_times=lambda line, slots, split: directional_duty_times(line, slots, split, frame_span))
         if directional is not None:
             directional_rows[identity] = directional
         line_rows.append({

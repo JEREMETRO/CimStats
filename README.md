@@ -6,11 +6,11 @@
 
 CimStats 是 Cities in Motion 2 的存档分析与可视化工具，帮助你了解城市出行、评估公交运营，并检查线网与乘客出行方案。它支持单人和多人存档，将线路、公司与城市数据呈现在地图、图表和报表中，为调整线路与运营安排提供依据。
 
-[![版本 0.3.2](https://img.shields.io/badge/版本-0.3.2-blue)](https://github.com/JEREMETRO/CimStats/releases/tag/v0.3.2)
+[![版本 0.3.4](https://img.shields.io/badge/版本-0.3.4-blue)](https://github.com/JEREMETRO/CimStats/releases/tag/v0.3.4)
 [![平台 Windows](https://img.shields.io/badge/平台-Windows-0078D4)](#快速上手)
 [![许可证 GPL-3.0-only](https://img.shields.io/badge/许可证-GPL--3.0--only-green)](LICENSE)
 
-当前源码正在验收 0.3.4，尚未发布。
+当前源码正在验收 0.3.6，尚未发布。
 
 ## 主要功能
 
@@ -42,7 +42,7 @@ CimStats 是 Cities in Motion 2 的存档分析与可视化工具，帮助你了
 
 适用于 Windows 11 x64，可读取 Cities in Motion 2 v1.6.3 的 `.save` 存档。预编译版本无需安装 Python。
 
-1. [下载正式版](https://github.com/JEREMETRO/CimStats/releases/latest)，运行 `CimStats_x64_v0.3.2.exe`。
+1. [下载正式版](https://github.com/JEREMETRO/CimStats/releases/latest)，运行 `CimStats_x64_v0.3.4.exe`。
 2. 点击“打开存档”，或将 `.save` 文件拖入窗口，等待解析完成。
 3. 从左侧选择最新信息、地图显示、线路查询或统计数据，按需设置筛选与时间范围。
 4. 查看结果后，可以导出图表、地图或工作簿。

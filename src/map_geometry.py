@@ -29,6 +29,7 @@ from map_model import (GroupCount, GroupFunctionCount, MapBuilding, MapRoad, Map
 from map_analysis import infer_direction
 from display_rules import format_line_name
 from map_route_metrics import saved_leg_map_length
+from map_visibility import operating_paths
 
 def runtime_root():
     """Source checkout root or the PyInstaller bundle root, never its parent."""
@@ -44,7 +45,7 @@ def probe_script():
 
 
 PROJECT = runtime_root()
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 SOCIAL_GROUPS = ('BlueCollar','WhiteCollar','Student','BusinessPeople','Pensioner','Tourist')
 
 
@@ -653,7 +654,8 @@ def restore_depot_turnarounds(snapshot, *, native_depot_ids=()):
     stops = {stop.id: stop for stop in snapshot.stops}
     new_routes = []
     for route in snapshot.routes:
-        index = _depot_turnaround(route, depots, stops, access_roads) if route.depot_id is not None else None
+        index = (_depot_turnaround(route, depots, stops, access_roads)
+                 if route.depot_id is not None and not route.passenger_bounds else None)
         if index is not None and (route.direction.kind, route.direction.terminal_index) != ('roundtrip', index):
             route = replace(route, direction=RouteDirection('roundtrip', index, terminal_rule='depot_turnaround'))
         new_routes.append(route)
@@ -662,6 +664,34 @@ def restore_depot_turnarounds(snapshot, *, native_depot_ids=()):
     if all(a is b for a, b in zip(new_routes, snapshot.routes)) and all(a is b for a, b in zip(new_stops, snapshot.stops)):
         return snapshot
     return replace(snapshot, routes=tuple(new_routes), stops=new_stops)
+
+
+def _apply_passenger_boundaries(route, profile):
+    if not profile:
+        return route
+    boundary = profile['split'] - 1  # The main depot is not in route.stop_ids.
+    bounds = tuple(profile['directions'][key].get('passenger_bounds') for key in ('down', 'up'))
+    if not all(bounds):
+        return route
+    bounds = tuple((first - 1, last - 1) for first, last in bounds)
+    down, up = bounds
+    if not 0 <= down[0] <= down[1] < boundary < up[0] <= up[1] < len(route.stop_ids):
+        return route
+    if len(route.depot_leg_paths) != 2 or len(route.leg_paths) != len(route.stop_ids) - 1:
+        return route
+    down_empty = (*range(down[0]), *range(down[1], boundary))
+    up_empty = (*range(boundary, up[0]), *range(up[1], len(route.leg_paths)))
+    old_depot = route.depot_leg_paths
+    down_paths = old_depot[0] + tuple(path for i in down_empty for path in route.leg_paths[i])
+    up_paths = tuple(path for i in up_empty for path in route.leg_paths[i]) + old_depot[1]
+    lengths = []
+    for previous, indices in zip(route.depot_map_length_units, (down_empty, up_empty)):
+        values = (previous, *(route.leg_map_length_units[i] for i in indices))
+        lengths.append(sum(values) if all(value is not None for value in values) else None)
+    result = replace(route, direction=RouteDirection('roundtrip', boundary, terminal_rule='depot_turnaround'),
+                     passenger_bounds=bounds, depot_paths=down_paths + up_paths,
+                     depot_leg_paths=(down_paths, up_paths), depot_map_length_units=tuple(lengths))
+    return replace(result, paths=operating_paths(result))
 
 
 def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None, *, direction_worker_dir=None):
@@ -788,7 +818,7 @@ def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None,
             if leg.get('dirty'):
                 issues.append(f'dirty_path:{index}')
         points=tuple(tuple(s['position']) for s in operational if s.get('position') is not None)
-        if not issues and len(points)==len(operational):
+        if not issues and len(points)==len(operational) and not line.get('directional'):
             direction_jobs.append((len(routes),points,tuple(analysis_legs),
                                    [s.get('name','') for s in operational]))
         depot=depots.get(records[0]['id']) if has_depot else None
@@ -808,6 +838,7 @@ def snapshot_from_data(data, source_hash='', asset_signature='', cancelled=None,
                                depot_position=tuple(depot['position']) if depot and depot.get('position') is not None else None,
                                leg_duration_ticks=tuple(line.get('leg_duration_ticks',()))[1:-1] if has_depot else (),
                                leg_road_spans=tuple(leg_road_spans),leg_corridor_segments=tuple(leg_corridor_segments)))
+        routes[-1] = _apply_passenger_boundaries(routes[-1], line.get('directional'))
     if direction_jobs:
         if direction_worker_dir is None:
             directions={index:infer_direction(points,legs,names,lambda:_check(cancelled))
@@ -852,6 +883,7 @@ def _decode_snapshot(d):
                                       'depot_map_length_units':tuple(r.get('depot_map_length_units',())),
                                       'stop_arrival_offsets_ticks':tuple(r.get('stop_arrival_offsets_ticks',())),
                                       'leg_duration_ticks':tuple(r.get('leg_duration_ticks',())),
+                                      'passenger_bounds':tuple(tuple(pair) for pair in r.get('passenger_bounds',())),
                                       'leg_road_spans':tuple(tuple(tuple(span) for span in leg)
                                                              for leg in r.get('leg_road_spans',())),
                                       'leg_corridor_segments':tuple(tuple(MapCorridorSegment(**(segment|{
@@ -1466,6 +1498,8 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None):
     if line is not None:
         print('line_fields:'+','.join(str(f.Name) for f in line.GetType().GetFields(e.FLAGS)),flush=True)
     frame_time_span = None
+    from cimod_timetable import export_line_directional
+    directional_timetables = e.saved_directional_timetables()
     while line is not None:
         oid=identity(line)
         if oid in seen: raise ValueError('Line linked list cycle')
@@ -1475,6 +1509,13 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None):
         company_id=str(field(players[owner_index],'m_id') or '') if owner_index is not None else ''
         legs=[]; line_stops=[]
         runtime_stops = array(field(line,'m_stops'))
+        directional = export_line_directional(directional_timetables, line, field, array,
+                                              lambda stop: e.can_stop_here_serialized(stop, waypoint_flags=waypoint_flags),
+                                              same_object=e.System.Object.ReferenceEquals)
+        if directional:
+            directional = dict(split=directional['split'], directions={
+                side: {'passenger_bounds': facts.get('passenger_bounds')}
+                for side, facts in directional['directions'].items()})
         for i,stop in enumerate(runtime_stops):
             actual=field(stop,'m_stop')
             line_stops.append(stop_record(actual)|dict(arrival_offset_ticks=optional_int(stop,'m_timeOffset')))
@@ -1499,6 +1540,7 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None):
                           mode=str(field(field(line,'m_type'),'m_id') or ''),company=str(field(owner,'m_name') or ''),
                           company_id=company_id,company_index=owner_index,stops=line_stops,legs=legs,
                           leg_duration_ticks=calculated_times,
+                          directional=directional,
                           previous_day_passengers=None,passenger_date=None,
                           passenger_diagnostic='no_serialized_previous_day_line_passengers',service=service_record(line)))
         line=field(line,'m_nextLine')

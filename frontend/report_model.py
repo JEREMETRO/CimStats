@@ -425,7 +425,8 @@ def load_session(export_dir: Path, tag: str, catalog_dir: Path | None = None) ->
             "站点客流": [{"站点序号": integer(x.get("站点序号")), "站点名称": x.get("站点名称", ""), "今日客流": integer(x.get("站点客流_今日")), "候车人数": integer(x.get("线路当前候车人数"))} for x in stops_by_line.get(key, [])],
             "车辆": [{"车辆编号": integer(x.get("车辆编号")), "车辆名称": x.get("车辆名称", ""), "今日客流": integer(x.get("车辆客流_今日")), "累计客流": integer(x.get("车辆客流_累计")), "下次发车": clock_minutes(x.get("下次发车", ""))} for x in vehicles_by_line.get(key, [])],
         }
-        load_directional_line(directional_lines.get(raw.get('对象ID')), line, _schedule_groups)
+        load_directional_line(directional_lines.get(raw.get('对象ID')), line, _schedule_groups,
+                              operating_date=current)
         lines.append(line)
 
     companies = []

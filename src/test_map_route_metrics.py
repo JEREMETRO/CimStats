@@ -48,6 +48,37 @@ def test_saved_business_terminal_index_is_used_not_geometric_midpoint_or_half_ti
     assert metrics(r,'up').duration_minutes == 46
 
 
+def test_dual_depot_internal_empty_legs_are_excluded_from_both_operating_directions():
+    from map_visibility import operating_leg_indices, operating_paths
+
+    legs = tuple((((float(i), 0, 0), (float(i + 1), 0, 0)),) for i in range(4))
+    r = route(stop_ids=(11, 12, 20, 21, 22), direction=RouteDirection('roundtrip', 2),
+              leg_paths=legs, passenger_bounds=((0, 1), (3, 4)),
+              leg_map_length_units=(1024000, 9000000, 8000000, 2048000),
+              stop_arrival_offsets_ticks=(0, 12*TICKS, 0, 4*TICKS, 22*TICKS))
+    assert tuple(operating_leg_indices(r)) == (0, 3)
+    assert operating_paths(r, 'down') == legs[0]
+    assert operating_paths(r, 'up') == legs[3]
+    assert metrics(r, 'down').duration_minutes == 12
+    assert metrics(r, 'up').duration_minutes == 18
+    assert metrics(r, 'up').speed_kmh == pytest.approx(4 / 18 * 60)
+
+
+def test_dual_depot_snapshot_retains_empty_paths_in_the_correct_direction():
+    from map_geometry import _apply_passenger_boundaries
+
+    paths = tuple((((float(i), 0, 0), (float(i + 1), 0, 0)),) for i in range(6))
+    base = route(stop_ids=(11, 12, 20, 21, 22), leg_paths=paths[1:5],
+                 depot_leg_paths=(paths[0], paths[5]), leg_map_length_units=(10, 20, 30, 40),
+                 depot_map_length_units=(1, 2))
+    raw = dict(split=3, directions={'down': {'passenger_bounds': (1, 2)},
+                                    'up': {'passenger_bounds': (4, 5)}})
+    result = _apply_passenger_boundaries(base, raw)
+    assert result.paths == paths[1] + paths[4]
+    assert result.depot_leg_paths == (paths[0] + paths[2], paths[3] + paths[5])
+    assert result.depot_map_length_units == (21, 32)
+
+
 @pytest.mark.parametrize('offsets', [(), (0,None,32*TICKS,58*TICKS), (0,12*TICKS),
                                        (0,40*TICKS,32*TICKS,58*TICKS), (0,0,0,0), (-1,0,32*TICKS,58*TICKS)])
 def test_unusable_saved_arrival_offsets_never_fall_back_to_full_line_duration(offsets):
@@ -179,4 +210,4 @@ def test_extraction_preserves_stop_occurrence_offsets_depot_partition_and_cache_
     assert r.leg_map_length_units == (100,200) and r.depot_map_length_units == (10,20)
     assert r.leg_duration_ticks == (8*TICKS,17*TICKS)
     restored=_decode_snapshot(json.loads(json.dumps(asdict(snapshot))))
-    assert restored == snapshot and restored.schema_version == SCHEMA_VERSION == 18
+    assert restored == snapshot and restored.schema_version == SCHEMA_VERSION

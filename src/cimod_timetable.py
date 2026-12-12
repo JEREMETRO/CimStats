@@ -9,6 +9,7 @@ from struct import Struct
 from line_schedule import MINUTE_TICKS
 
 DAY = 1440 * MINUTE_TICKS
+WEEK = 7 * DAY
 MAX_PAYLOAD = 64 * 1024 * 1024
 MAX_ROWS = 2_000_000
 FOOTER = Struct('<q32s16s')
@@ -126,7 +127,15 @@ def _period(reader, version):
     return Period(start, end, interval, size, configuration, imported=rows)
 
 
-def _expand(periods):
+def _starts_at(period, ticks):
+    if not period.interval:
+        return False
+    if period.imported is not None:
+        return bool(period.imported and period.imported[0].ticks == ticks)
+    return period.start == ticks
+
+
+def _expand(periods, next_periods=()):
     rows = []
     for index, period in enumerate(periods):
         if not period.interval:
@@ -134,16 +143,22 @@ def _expand(periods):
         if period.imported is not None:
             rows.extend(period.imported)
             continue
-        shared = period.start != period.end == DAY
+        shared = period.start != period.end and period.end >= DAY and any(
+            _starts_at(other, period.end - DAY) for other in next_periods)
         for other_index, other in enumerate(periods):
             if index == other_index:
                 continue
-            shared |= other.start == period.end and other.start != period.start
+            shared |= period.start != period.end and _starts_at(other, period.end)
             if other.interval and other.imported is None and (
                     period.start == other.start or period.start < other.end and other.start < period.end):
                 raise ValueError('Cimod 班表时段重叠')
         stop = period.end if shared else period.end + 1
-        for ordinal, ticks in enumerate(range(period.start, stop, period.interval * MINUTE_TICKS)):
+        first_only, first_and_last = 2147483647, 2147483646
+        times = range(period.start, stop, period.interval * MINUTE_TICKS)
+        if period.interval in (first_only, first_and_last):
+            times = ((period.start, period.end) if period.interval == first_and_last and
+                     period.start < period.end < stop else (period.start,))
+        for ordinal, ticks in enumerate(times):
             if period.pattern:
                 match = period.pattern[ordinal % len(period.pattern)]
                 size, configuration = match.size, match.configuration
@@ -168,8 +183,8 @@ def _week(reader, version, optional=False):
         day, periods = reader.fields('BB')
         if day in week or day >= 7 or periods > 32:
             raise ValueError('Cimod 班表星期或时段数无效')
-        week[day] = _expand(tuple(_period(reader, version) for _ in range(periods)))
-    return tuple(week[day] for day in range(7))
+        week[day] = tuple(_period(reader, version) for _ in range(periods))
+    return tuple(_expand(week[day], week[(day + 1) % 7]) for day in range(7))
 
 
 def _legacy_table(reader, *, snapshot):
@@ -295,15 +310,42 @@ def _active_tables(tables, day):
     return tuple(row[1:] for row in tables if row[0] & (1 << day) and row[-1])
 
 
+def directional_vehicle_needs(weeks, duties):
+    """Apply Cimod's exact weekly checkout/return occupancy to both depots."""
+    if not any(rows for week in weeks for rows in week):
+        return {'peak': 0, 'average_1024': 0}
+    if not duties or any(lead < 0 or duration <= 0 for lead, duration in duties):
+        return None
+    changes = []
+    active = occupied = 0
+    for week, (lead, duration) in zip(weeks, duties):
+        cycles, remainder = divmod(duration, WEEK)
+        for day, rows in enumerate(week):
+            for row in rows:
+                start = (day * DAY + row.ticks - lead) % WEEK
+                occupied += duration
+                active += cycles
+                if remainder:
+                    end = start + remainder
+                    active += int(end >= WEEK)
+                    changes.extend(((start, 1), (end % WEEK, -1)))
+    peak = active
+    for _, change in sorted(changes):  # Return releases the vehicle before a simultaneous dispatch.
+        active += change
+        peak = max(peak, active)
+    return {'peak': peak, 'average_1024': occupied * 1024 // WEEK}
+
+
 def _saved_geometry(slots, calls, field, array):
     from map_route_metrics import saved_leg_map_length
 
-    if len(calls) < 2:
-        return dict(map_length=None, duration_ticks=None, station_count=len(calls))
+    if not calls:
+        return dict(map_length=None, duration_ticks=None, station_count=0, passenger_bounds=None)
     first, last = calls[0], calls[-1]
     legs = slots[first:last]
+    facts = dict(station_count=len(calls), passenger_bounds=(first, last))
     if any(field(slot, 'm_pathDirty') is not False for slot in legs):
-        return dict(map_length=None, duration_ticks=None, station_count=len(calls))
+        return dict(map_length=None, duration_ticks=None, **facts)
     lengths = [saved_leg_map_length(field(slot, 'm_path'), field, array) for slot in legs]
     length = sum(lengths) if all(value is not None for value in lengths) else None
     offsets = [field(slot, 'm_timeOffset') for slot in slots[first:last+1]]
@@ -313,10 +355,10 @@ def _saved_geometry(slots, calls, field, array):
         delta = int(offsets[-1]) - int(offsets[0])
         if delta > 0 or length == 0:
             duration = delta
-    return dict(map_length=length, duration_ticks=duration, station_count=len(calls))
+    return dict(map_length=length, duration_ticks=duration, **facts)
 
 
-def export_line_directional(timetables, line, field, array, can_stop_here, *, same_object=is_):
+def export_line_directional(timetables, line, field, array, can_stop_here, *, same_object=is_, duty_times=None):
     """Bind schedule records to the exact serialized line, then project native facts."""
     if not timetables:
         return None
@@ -362,4 +404,6 @@ def export_line_directional(timetables, line, field, array, can_stop_here, *, sa
                    else dict(map_length=None, duration_ticks=None, station_count=None))
         schedules = [[[row.ticks, row.size, row.configuration, row.table] for row in day] for day in week]
         directions[direction] = dict(**metrics, week=schedules)
-    return dict(split=split, native_stop_ids=record.stop_ids, saved_ids=saved_ids, depots=depots, directions=directions)
+    duties = duty_times(line, slots, split) if duty_times is not None else None
+    return dict(split=split, native_stop_ids=record.stop_ids, saved_ids=saved_ids, depots=depots,
+                directions=directions, vehicle_needs=directional_vehicle_needs(record.weeks, duties))

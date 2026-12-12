@@ -14,6 +14,11 @@ def operating_leg_indices(route, direction='whole', *, leg_count=None):
     terminal = route.direction.terminal_index
     count = len(route.leg_paths) if leg_count is None else leg_count
     indices = range(count)
+    if route.passenger_bounds:
+        bounds = route.passenger_bounds
+        if direction != 'whole':
+            bounds = (bounds[direction == 'up'],)
+        return tuple(i for start, end in bounds for i in range(start, min(end, count)))
     if route.direction.kind != 'roundtrip' or terminal is None:
         return indices
     if direction == 'up':
@@ -62,7 +67,8 @@ def route_stop_symbols(route, stops):
         return tuple((-1,sid,stops[sid].position) for sid in route.stop_ids
                      if sid in stops and stops[sid].can_stop is not False)
     records=[]
-    for i,paths in enumerate(route.leg_paths):
+    for i in operating_leg_indices(route):
+        paths = route.leg_paths[i]
         if not usable_paths(paths):
             continue
         usable=tuple(path for path in paths if len(path)>1)

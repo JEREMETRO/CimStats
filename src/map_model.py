@@ -211,6 +211,8 @@ class MapRoute:
     # clipped distance bounds along the forward centreline in native metres.
     leg_road_spans: tuple[tuple[tuple[int, int, bool, float, float], ...], ...] = ()
     leg_corridor_segments: tuple[tuple[MapCorridorSegment, ...], ...] = ()
+    # First and last passenger-stop index in stop_ids for down, then up.
+    passenger_bounds: tuple[tuple[int, int], ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class MapSnapshot:
@@ -222,7 +224,7 @@ class MapSnapshot:
     asset_signature: str = ''
     diagnostics: tuple[str, ...] = ()
     bounds: tuple[float, float, float, float] = (0., 0., 1., 1.)
-    schema_version: int = 18
+    schema_version: int = 19
     junctions: tuple[MapJunction, ...] = ()
 
 class MapModel:

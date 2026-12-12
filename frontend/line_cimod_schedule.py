@@ -4,7 +4,7 @@ from collections import defaultdict
 from json import loads
 
 from display_rules import display_map_km, format_garage
-from line_schedule import MINUTE_TICKS
+from line_schedule import MINUTE_TICKS, STOP_GAP_TICKS, interval_text
 
 
 def line_direction_data(line):
@@ -48,7 +48,7 @@ def load_directional_profiles(export_dir):
         return {}
 
 
-def load_directional_line(profile, line, schedule_groups):
+def load_directional_line(profile, line, schedule_groups, *, operating_date=None):
     if not profile or set(profile['directions']) != {'down', 'up'}:
         return
     company = line['公司名称']
@@ -69,3 +69,28 @@ def load_directional_line(profile, line, schedule_groups):
         }
     line['原生分向班表'] = dict(depots=depots, directions=directions, split=profile['split'],
                                   native_stop_ids=profile['native_stop_ids'], saved_ids=profile.get('saved_ids', profile['native_stop_ids']))
+    if operating_date is not None:
+        day = (operating_date.weekday() + 1) % 7
+        daily = [facts['week'][day] for facts in directions.values()]
+        counts = [(len(rows), facts) for rows, facts in zip(daily, directions.values())]
+        count = sum(n for n, _ in counts)
+        intervals = [right[0] - left[0] for rows in daily for left, right in zip(rows, rows[1:])
+                     if right[0] - left[0] < STOP_GAP_TICKS]
+        mean_interval = sum(intervals) / len(intervals) / MINUTE_TICKS if intervals else None
+        passenger = line['今日客流']
+        totals = {}
+        for field, label, digits in (('单程时间', '行车总时间', 2), ('地图里程', '行车总里程', 6)):
+            totals[label] = (None if any(n and facts[field] is None for n, facts in counts)
+                             else round(sum(n * facts[field] for n, facts in counts if n), digits))
+        km = totals['行车总里程']
+        need = profile.get('vehicle_needs') or {}
+        avg = need.get('average_1024')
+        line.update(totals, 当日发班数=count, 已确认当日发班数=count,
+                    班次数据完整=True, 运行日未知班次=[], 班次诊断=[],
+                    今日平均单班人次=round(passenger / count, 2) if count else 0,
+                    今日平均车公里人次=round(passenger / km, 2) if km else None if km is None else 0,
+                    理论最大车辆需求数=need.get('peak'),
+                    平均车辆需求数=avg / 1024 if avg is not None else None,
+                    平均间隔=interval_text(mean_interval),
+                    当日发班数Tooltip='模拟当日上下行客运班次合计。',
+                    平均车辆需求数Tooltip='按双向班表计算的周平均车辆需求。')

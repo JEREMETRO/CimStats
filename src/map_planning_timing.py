@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from line_duration import vehicle_duration_ticks
+from line_duration import frame_duration_from_time_speed, vehicle_duration_ticks
 
 
 def install_vehicle_catalog(runtime, runtime_data):
@@ -37,7 +37,7 @@ class PlanningTiming:
         apply = rules.GetType().GetMethod('ApplyValue', flags)
         time_speed = int(apply.Invoke(rules, self.args(self.S.String('general'), self.S.String('time-speed'))))
         # RulesetData.Apply derives the current frame duration from the saved rule.
-        self.frame = 10_000_000 * time_speed // 200
+        self.frame = frame_duration_from_time_speed(time_speed)
         self.walk_speed = int(apply.Invoke(rules, self.args(self.S.String('general'), self.S.String('citizen-speed'))))
         if self.frame <= 0 or self.walk_speed <= 0:
             raise ValueError('Native planning timing inputs are missing from the save')

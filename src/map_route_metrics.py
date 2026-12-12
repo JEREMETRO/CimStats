@@ -67,13 +67,18 @@ def selected_route_metrics(route: MapRoute, direction: str = 'whole', include_de
     # Whole-route information keeps its original line-page availability rules.
     station_count = None
     if effective != 'whole':
-        start, end = (0, terminal) if effective == 'down' else (terminal, len(route.stop_ids)-1)
+        if route.passenger_bounds:
+            start, end = route.passenger_bounds[effective == 'up']
+        else:
+            start, end = (0, terminal) if effective == 'down' else (terminal, len(route.stop_ids)-1)
         station_count = sum(identity not in waypoint_ids for identity in route.stop_ids[start:end+1])
     indices = tuple(operating_leg_indices(route, effective, leg_count=max(0,expected_legs)))
     lengths = route.leg_map_length_units
     selected_lengths = ([lengths[i] for i in indices]
                         if expected_legs > 0 and len(lengths) == expected_legs else [])
     operating = _km(selected_lengths)
+    if route.passenger_bounds and not indices:
+        operating = 0.
     depot = route.depot_map_length_units
     depot_indices = (0,1) if effective == 'whole' else (0,) if effective == 'down' else (1,)
     depot_lengths = [depot[i] for i in depot_indices] if len(depot) == 2 else []
