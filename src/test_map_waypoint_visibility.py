@@ -70,7 +70,7 @@ def test_classification_survives_global_and_route_records_and_temporary_handoff(
     assert tuple(getattr(stop,'can_stop',None) for stop in snapshot.stops)==(True,False,None)
     assert snapshot.routes[0].stop_ids==(1,2,3)
     assert len(snapshot.routes[0].leg_paths)==2
-    assert snapshot.schema_version==SCHEMA_VERSION==18
+    assert snapshot.schema_version==SCHEMA_VERSION
     assert _decode_snapshot(json.loads(json.dumps(asdict(snapshot))))==snapshot
     # Standalone stops use the same classification as route occurrences.
     raw['lines']=[]

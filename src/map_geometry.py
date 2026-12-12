@@ -1288,14 +1288,15 @@ def _worker(config):
     _install_catalog(e,catalog)
     print(f'assets:{len(catalog)}',flush=True)
     root,_=e.load_root(True); print('deserialized',flush=True)
-    data=_extract_objects(e,root,catalog,distribution_tables=distribution_tables)
+    data=_extract_objects(e,root,catalog,distribution_tables=distribution_tables,
+                          directional_timetables=e.saved_directional_timetables())
     if config.get('geometry_format')=='ndjson':
         _write_geometry_ndjson(data,job/'geometry.ndjson')
     else:
         (job/'geometry.json').write_text(json.dumps(data,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
 
 
-def _extract_objects(e,root,catalog,*,distribution_tables=None):
+def _extract_objects(e,root,catalog,*,distribution_tables=None,directional_timetables=None):
     # pythonnet reflection metadata lookup is expensive for hundreds of
     # thousands of associations. Cache by managed wrapper type and field name;
     # GetValue still reads the actual object, never a cached observation.
@@ -1499,7 +1500,6 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None):
         print('line_fields:'+','.join(str(f.Name) for f in line.GetType().GetFields(e.FLAGS)),flush=True)
     frame_time_span = None
     from cimod_timetable import export_line_directional
-    directional_timetables = e.saved_directional_timetables()
     while line is not None:
         oid=identity(line)
         if oid in seen: raise ValueError('Line linked list cycle')
@@ -1509,9 +1509,11 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None):
         company_id=str(field(players[owner_index],'m_id') or '') if owner_index is not None else ''
         legs=[]; line_stops=[]
         runtime_stops = array(field(line,'m_stops'))
-        directional = export_line_directional(directional_timetables, line, field, array,
-                                              lambda stop: e.can_stop_here_serialized(stop, waypoint_flags=waypoint_flags),
-                                              same_object=e.System.Object.ReferenceEquals)
+        directional = None
+        if directional_timetables:
+            directional = export_line_directional(directional_timetables, line, field, array,
+                                                  lambda stop: e.can_stop_here_serialized(stop, waypoint_flags=waypoint_flags),
+                                                  same_object=e.System.Object.ReferenceEquals)
         if directional:
             directional = dict(split=directional['split'], directions={
                 side: {'passenger_bounds': facts.get('passenger_bounds')}
