@@ -6,7 +6,7 @@ from operator import is_
 from pathlib import Path
 from struct import Struct
 
-from line_schedule import MINUTE_TICKS
+from line_schedule import MINUTE_TICKS, STOP_GAP_TICKS
 
 DAY = 1440 * MINUTE_TICKS
 WEEK = 7 * DAY
@@ -44,6 +44,17 @@ class DirectionalTimetable:
     vehicle_type: str
     weeks: tuple
     legacy_baseline: tuple
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceTable:
+    days: int
+    start: int
+    end: int
+    interval: int
+    size: int
+    configuration: int
+    ticks: tuple[int, ...]
 
 
 class _Reader:
@@ -235,20 +246,25 @@ def _snapshot(data):
                 raise ValueError('Cimod 班表主副站无效')
             if any(len(a) != len(b) for a, b in zip(down, up)):
                 raise ValueError('Cimod 双向班次不平衡')
-            if not legacy_mode:
-                by_line[line] = DirectionalTimetable(main, secondary, split, stops, type_name,
-                                                    (down, up), baseline)
+        elif not main or split != -1 or up:
+            raise ValueError('Cimod 单车库班表无效')
+        if not legacy_mode:
+            weeks = (down, up) if secondary else (down,)
+            by_line[line] = DirectionalTimetable(main, secondary, split, stops, type_name, weeks, baseline)
     reader.finish()
     return by_line
 
 
-def _envelope(payload):
+def _envelope(payload, *, map_name=None, save_ticks=None):
     reader = _Reader(payload)
     marker, = reader.fields('4s')
     if marker not in (b'GBS1', b'GBS2'):
         raise ValueError('Cimod 班表存档扩展格式未知')
-    reader.dotnet_string()  # Map identity, also checked by the game on restore.
-    reader.read(8)          # Save clock.
+    original_map = reader.dotnet_string()
+    clock, = reader.fields('q')
+    if ((map_name is not None and original_map != map_name)
+            or (save_ticks is not None and clock != save_ticks)):
+        raise ValueError('Cimod 班表与存档地图或时间不符')
     schedules = _snapshot(reader.read(reader.count(MAX_PAYLOAD, 1)))
     for _ in range(reader.count(32768, 8)):
         reader.read(4)  # Archived line identity.
@@ -277,8 +293,8 @@ def has_timetable_extension(path):
         return stream.read(len(MAGIC)) == MAGIC
 
 
-def read_directional_timetables(path):
-    """Return active dual-depot records by native line object ID."""
+def read_directional_timetables(path, *, map_name=None, save_ticks=None):
+    """Read active Cimod schedules, with one or two directions per saved line."""
     with Path(path).open('rb') as stream:
         length = stream.seek(0, 2)
         if length < FOOTER.size:
@@ -293,21 +309,49 @@ def read_directional_timetables(path):
         payload = stream.read(size)
         if sha256(payload).digest() != digest:
             raise ValueError('Cimod 班表扩展校验失败')
-    return _envelope(payload)
+    return _envelope(payload, map_name=map_name, save_ticks=save_ticks)
 
 
-def _native_tables(line, field, array):
+def native_tables(line, field, array):
+    """Read every ordinary row, including duplicate departures and disabled templates."""
     for table in array(field(line, 'm_timeTables')):
         days, start, end, interval, size, config = (
             int(field(table, key) or 0) for key in ('m_activeDays', 'm_startTime', 'm_endTime',
                                                     'm_interval', 'm_preferSize', 'm_trainConfiguration'))
-        ticks = tuple(sorted({int(field(row, 'm_departure') or 0)
-                              for row in array(field(table, 'm_rows'))}))
-        yield days, start, end, interval, size, config, ticks
+        ticks = tuple(int(field(row, 'm_departure') or 0) for row in array(field(table, 'm_rows')))
+        yield ServiceTable(days, start, end, interval, size, config, ticks)
+
+
+def _baseline(tables):
+    return tuple((t.days, t.start, t.end, t.interval, t.size, t.configuration, tuple(sorted(set(t.ticks))))
+                 for t in tables)
 
 
 def _active_tables(tables, day):
     return tuple(row[1:] for row in tables if row[0] & (1 << day) and row[-1])
+
+
+def _fine_tables(week):
+    """Mirror MakeNativeTables, combining identical days into weekday masks.
+
+    A source index distinguishes simultaneous extra services. Keep shutdown
+    gaps separate so that map service filters never span a break in service.
+    """
+    masks = {}
+    for day, rows in enumerate(week):
+        groups = {}
+        segment = 0
+        for index, row in enumerate(rows):
+            if index and row.ticks - rows[index - 1].ticks >= STOP_GAP_TICKS:
+                segment += 1
+            groups.setdefault((segment, row.table, row.size, row.configuration), []).append(row.ticks)
+        for (_, source, size, configuration), ticks in groups.items():
+            key = source, size, configuration, tuple(ticks)
+            masks[key] = masks.get(key, 0) | (1 << day)
+    return tuple(ServiceTable(mask, ticks[0], ticks[-1],
+                              ticks[1] - ticks[0] if len(ticks) > 1 else MINUTE_TICKS,
+                              size, configuration, ticks)
+                 for (_, size, configuration, ticks), mask in masks.items())
 
 
 def directional_vehicle_needs(weeks, duties):
@@ -358,36 +402,68 @@ def _saved_geometry(slots, calls, field, array):
     return dict(map_length=length, duration_ticks=duration, **facts)
 
 
-def export_line_directional(timetables, line, field, array, can_stop_here, *, same_object=is_, duty_times=None):
-    """Bind schedule records to the exact serialized line, then project native facts."""
-    if not timetables:
-        return None
-    record = timetables.get(int(field(line, 'm_objectID') or 0))
-    if record is None or field(line, 'm_complete') is not True:
+def _match_stops(record, line, field, array, same_object):
+    """Validate the complete native stop order before accepting either kind of schedule."""
+    if field(line, 'm_complete') is not True:
         return None
     split = record.split_index
     slots = array(field(line, 'm_stops'))
     stops = [field(slot, 'm_stop') for slot in slots]
     depot = field(line, 'm_depot')
     main = stops[0] if stops else None
-    if (len(stops) != len(record.stop_ids) or any(stop is None for stop in stops)
+    if (len(stops) < 2 or len(stops) != len(record.stop_ids) or any(stop is None for stop in stops)
             or str(field(field(line, 'm_type'), 'm_id') or '') != record.vehicle_type
             or record.stop_ids[0] != record.main_depot_id
-            or record.stop_ids[split] != record.secondary_depot_id
             or not same_object(depot, main)
-            or not all(stop.GetType().Name == 'DepotData' for stop in (main, stops[split]))):
+            or main.GetType().Name != 'DepotData'
+            or (split >= 0 and (split >= len(stops) or record.stop_ids[split] != record.secondary_depot_id))):
         return None
     # The original offline deserializer leaves the registered ID of a
     # DepotData at zero. Match the game's object references and exact split
     # occurrence as well as every native stop ID that survived deserialization.
     depots_by_slot = [stop.GetType().Name == 'DepotData' for stop in stops]
     native_split = next((i for i, stop in enumerate(stops)
-                         if depots_by_slot[i] and not same_object(depot, stop)), None)
+                         if depots_by_slot[i] and not same_object(depot, stop)), -1)
     saved_ids = tuple(int(field(stop, 'm_objectID') or 0) for stop in stops)
     if native_split != split or any(actual != expected and (actual != 0 or not is_depot)
                                    for actual, expected, is_depot in zip(saved_ids, record.stop_ids, depots_by_slot)):
         return None
-    projected = tuple(_native_tables(line, field, array))
+    return slots, stops, depots_by_slot, saved_ids
+
+
+def single_depot_tables(timetables, line, field, array, *, same_object=is_, original=None):
+    """Resolve a single-depot line without promoting it to a two-direction profile.
+
+    None selects the original native tables. An empty tuple is an explicitly
+    empty fine schedule and must never bring the compatibility rows back.
+    """
+    record = timetables.get(int(field(line, 'm_objectID') or 0)) if timetables else None
+    if record is None or record.secondary_depot_id or not _match_stops(record, line, field, array, same_object):
+        return None
+    if original is None:
+        original = tuple(native_tables(line, field, array))
+    projected = _baseline(original)
+    week = list(record.weeks[0])
+    # A later edit in the original game supersedes only the days it changed.
+    for day in range(7):
+        if _active_tables(projected, day) != _active_tables(record.legacy_baseline, day):
+            week[day] = sorted((Departure(tick, table.size, table.configuration, index)
+                                for index, table in enumerate(original) if table.days & (1 << day)
+                                for tick in table.ticks), key=lambda row: (row.ticks, row.table))
+    return _fine_tables(week)
+
+
+def export_line_directional(timetables, line, field, array, can_stop_here, *, same_object=is_, duty_times=None):
+    """Bind a dual-depot record to the exact serialized line, then project native facts."""
+    record = timetables.get(int(field(line, 'm_objectID') or 0)) if timetables else None
+    if record is None or not record.secondary_depot_id:
+        return None
+    matched = _match_stops(record, line, field, array, same_object)
+    if matched is None:
+        return None
+    slots, stops, depots_by_slot, saved_ids = matched
+    split = record.split_index
+    projected = _baseline(native_tables(line, field, array))
     if any(_active_tables(projected, day) != _active_tables(record.legacy_baseline, day) for day in range(7)):
         # Original game's editor can leave a stale extension. Its compatibility
         # schedule then wins on load, so don't present the stale paired plan.

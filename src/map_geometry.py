@@ -1033,7 +1033,10 @@ class MapGeometryService:
         _check(cancelled)
         save=FilePath(save_path).resolve()
         source_hash=_digest(save,cancelled); asset_signature=self._asset_signature(cancelled)
-        key=f'{source_hash}-{asset_signature}-v{SCHEMA_VERSION}'
+        from cimod_timetable import has_timetable_extension
+        # Only maps with a saved Cimod timetable can retain the old compatibility rows.
+        schedule_key = '-fine1' if has_timetable_extension(save) else ''
+        key=f'{source_hash}-{asset_signature}{schedule_key}-v{SCHEMA_VERSION}'
         with self._lock:
             snapshot=self._memory.get(key)
         if snapshot is not None:
@@ -1289,7 +1292,7 @@ def _worker(config):
     print(f'assets:{len(catalog)}',flush=True)
     root,_=e.load_root(True); print('deserialized',flush=True)
     data=_extract_objects(e,root,catalog,distribution_tables=distribution_tables,
-                          directional_timetables=e.saved_directional_timetables())
+                          directional_timetables=e.saved_directional_timetables(root))
     if config.get('geometry_format')=='ndjson':
         _write_geometry_ndjson(data,job/'geometry.ndjson')
     else:
@@ -1332,6 +1335,14 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None,directional_timet
         value = field(obj, name)
         return bool(value) if value is not None else None
     def service_record(line):
+        fine = (single_depot_tables(directional_timetables, line, field, array,
+                                    same_object=e.System.Object.ReferenceEquals)
+                if directional_timetables else None)
+        if fine is not None:
+            return dict(active=optional_bool(line, 'm_active'), complete=optional_bool(line, 'm_complete'),
+                        timetables=[dict(active_days=t.days, start_tick=t.start, end_tick=t.end,
+                                         interval_tick=t.interval, preferred_size=t.size,
+                                         departure_ticks=t.ticks) for t in fine])
         tables = field(line, 'm_timeTables')
         return dict(active=optional_bool(line, 'm_active'), complete=optional_bool(line, 'm_complete'),
                     timetables=None if tables is None else [dict(
@@ -1499,7 +1510,7 @@ def _extract_objects(e,root,catalog,*,distribution_tables=None,directional_timet
     if line is not None:
         print('line_fields:'+','.join(str(f.Name) for f in line.GetType().GetFields(e.FLAGS)),flush=True)
     frame_time_span = None
-    from cimod_timetable import export_line_directional
+    from cimod_timetable import export_line_directional, single_depot_tables
     while line is not None:
         oid=identity(line)
         if oid in seen: raise ValueError('Line linked list cycle')

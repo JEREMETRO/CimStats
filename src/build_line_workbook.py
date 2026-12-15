@@ -103,11 +103,17 @@ def safe_sheet_name(name: str, used: set[str]) -> str:
     return candidate
 
 
-def date_groups(mask: int) -> list[str]:
+WORKDAYS = ("周一", "周二", "周三", "周四")
+OTHER_DAYS = ("周五", "周六", "周日")
+
+
+def date_groups(mask: int, *, split_weekdays=False) -> list[str]:
     """Expand a game's weekday bitmask into the requested reporting groups."""
     groups = []
     # CIM2 uses Sunday=bit 0 through Saturday=bit 6.
-    if mask & 0b0011110:  # Monday-Thursday
+    if split_weekdays:
+        groups.extend(name for day, name in enumerate(WORKDAYS, 1) if mask & (1 << day))
+    elif mask & 0b0011110:  # Monday-Thursday
         groups.append("周一至周四")
     if mask & 0b0100000:  # Friday
         groups.append("周五")
@@ -118,6 +124,22 @@ def date_groups(mask: int) -> list[str]:
     if mask == 0:
         groups.append("未启用")
     return groups or ["其他"]
+
+
+def schedule_columns(timetables):
+    """A combined column is safe only when every active fine row covers all four weekdays."""
+    split = any((integer(row.get("运行日掩码")) & 30) not in (0, 30) for row in timetables)
+    return (WORKDAYS if split else ("周一至周四",)) + OTHER_DAYS
+
+
+def group_rows(rows, columns):
+    groups = {name: [] for name in columns}
+    for row in rows:
+        mask = integer(row.get("时刻表_运行日掩码"))
+        for name in date_groups(mask, split_weekdays="周一" in groups):
+            if name in groups:
+                groups[name].append(row)
+    return groups
 
 
 def mask_label(mask: int) -> str:
@@ -214,13 +236,17 @@ def main() -> None:
     for rows in departures_by_line.values():
         rows.sort(key=lambda r: (integer(r.get("发班_tick", "0")), integer(r.get("时刻表序号", "0")), integer(r.get("发班序号", "0"))))
 
+    fine_keys = {(r["公司序号"], r["线路类型"], r["线路号"]) for r in lines if integer(r.get("Cimod环行班表"))}
+    columns = schedule_columns(row for key, row in timetable_by_key.items() if key[:3] in fine_keys)
+    by_day = {key: group_rows(rows, columns) for key, rows in departures_by_line.items()}
+    empty = group_rows([], columns)
     wb = Workbook()
     used_names = set()
     line_info_headers = [
         "公司名称", "运输制式", "线路号", "线路名称", "开线日期", "线路车库", "最近改线日期", "单程时间", "地图里程", "折算里程", "核定速度", "站点数",
         "当日发班数", "行车总时间", "理论最大车辆需求数", "累计客流", "平均客流", "今日客流",
         "今日平均单班人次", "今日平均车公里人次", "当前配车数", "每周收入", "每周支出",
-        "周一至周四发班数量", "周五发班数量", "周六发班数量", "周日发班数量",
+        *(f"{name}发班数量" for name in columns),
     ]
     line_info_rows = []
     overview_rows = []
@@ -241,14 +267,7 @@ def main() -> None:
         elapsed_shift = max((current_tick - opened_tick) >> 10, 1) if opened_tick > 0 else None
         sheet_name = safe_sheet_name(f"{line['线路类型']}{format_line_name(line['线路号'], line.get('线路名称', ''))}", used_names)
         sheet_map[key] = sheet_name
-        grouped_departures = {group: [] for group in ("周一至周四", "周五", "周六", "周日")}
-        for departure in departures_by_line.get(key, []):
-            mask = integer(departure.get("时刻表_运行日掩码", "0"))
-            for group in date_groups(mask):
-                if group in grouped_departures:
-                    grouped_departures[group].append(departure)
-        for rows in grouped_departures.values():
-            rows.sort(key=lambda r: (integer(r.get("发班_tick", "0")), integer(r.get("时刻表序号", "0")), integer(r.get("发班序号", "0"))))
+        grouped_departures = by_day.get(key, empty)
         cumulative = integer(line.get("客流_累计", "0"))
         income = integer(line.get("收入_累计", "0"))
         expenses = integer(line.get("支出_累计", "0"))
@@ -287,7 +306,7 @@ def main() -> None:
             integer(line.get("客流_今日", "0")),
             metrics["今日平均单班人次"], metrics["今日平均车公里人次"], integer(line.get("配车数", "0")),
             round(income / LINE_MONEY_SCALE, 2), round(expenses / LINE_MONEY_SCALE, 2),
-            len(grouped_departures["周一至周四"]), len(grouped_departures["周五"]), len(grouped_departures["周六"]), len(grouped_departures["周日"]),
+            *(len(grouped_departures[name]) for name in columns),
         ]
         line_info_rows.append(info_row)
         overview_rows.append({
@@ -357,22 +376,16 @@ def main() -> None:
         ws = wb.create_sheet(sheet_map[key])
         ws.append(["当前日期", current_date, "当前时间", current_time])
         ws.append(["公司名称", company_name(line.get("公司名称", "")), "运输制式", line.get("线路类型", ""), "线路名称", format_line_name(line.get("线路号", "0"), line.get("线路名称", ""))])
-        grouped_departures = {group: [] for group in ("周一至周四", "周五", "周六", "周日")}
-        for row in departures_by_line.get(key, []):
-            for group in date_groups(integer(row.get("时刻表_运行日掩码", "0"))):
-                if group in grouped_departures:
-                    grouped_departures[group].append(row)
-        for rows in grouped_departures.values():
-            rows.sort(key=lambda r: (integer(r.get("发班_tick", "0")), integer(r.get("时刻表序号", "0")), integer(r.get("发班序号", "0"))))
-        ws.append(["周一至周四发班数量", len(grouped_departures["周一至周四"]), "周五发班数量", len(grouped_departures["周五"]), "周六发班数量", len(grouped_departures["周六"]), "周日发班数量", len(grouped_departures["周日"])])
+        grouped_departures = by_day.get(key, empty)
+        ws.append([cell for name in columns for cell in (f"{name}发班数量", len(grouped_departures[name]))])
         headers = []
-        for group in ("周一至周四", "周五", "周六", "周日"):
+        for group in columns:
             headers.extend([f"{group}发班时间", f"{group}首选车型"])
         ws.append(headers)
         max_rows = max((len(rows) for rows in grouped_departures.values()), default=0)
         for idx in range(max_rows):
             values = []
-            for group in ("周一至周四", "周五", "周六", "周日"):
+            for group in columns:
                 row = grouped_departures[group][idx] if idx < len(grouped_departures[group]) else None
                 values.extend([
                     clock_minutes(row.get("发班时间", "")) if row else "",

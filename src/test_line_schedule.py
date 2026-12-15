@@ -508,7 +508,7 @@ def test_runtime_row_appends_average_cache_and_depot_name_without_loading_runtim
                      line={'m_vehiclesNeededAvg': 2560}, depot={'m_number': 3, 'm_name': '东北电车厂'},
                      owner_index=0, owner_id='p1', owner_name='same', mode='有轨电车', number=12,
                      datetime_text=lambda value: '', duration_text=lambda value: '',
-                     vehicles=[], timetables=[], stops=[], runtime_top=4, map_length=1,
+                     vehicles=[], timetables=[], stops=[], fine=False, runtime_top=4, map_length=1,
                      runtime_length=2, runtime_duration=36000000000, identity=99)
     row = eval(compile(ast.Expression(call.args[0]), '<line-export>', 'eval'), namespace)
     assert row['平均车辆需求数_缓存_fixed'] == 2560

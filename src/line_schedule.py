@@ -364,6 +364,26 @@ def rounded_schedule_presentation(summary):
     return updated
 
 
+def weekly_vehicle_slots(departures, duration):
+    """Return the native peak and 1024-scaled mean using exact (mask, tick) pairs."""
+    changes = [0] * 2016
+    slot_ticks = 5 * MINUTE_TICKS
+    for mask, tick in departures:
+        for day in range(7):
+            if mask & (1 << day):
+                start = (day * 288 + tick // slot_ticks) % 2016
+                end = (day * 288 + (tick + duration) // slot_ticks) % 2016
+                if start < end:
+                    changes[start] += 1
+                    changes[end] -= 1
+    active = peak = occupied = 0
+    for change in changes:
+        active += change
+        peak = max(active, peak)
+        occupied += active
+    return peak, (occupied << 10) // 2016
+
+
 def weekly_vehicle_average(entries, duration_tick):
     """Mirror the game's 7×288-slot fixed-point mean, including endpoint wrap.
 
@@ -374,8 +394,7 @@ def weekly_vehicle_average(entries, duration_tick):
     duration = optional_integer(duration_tick)
     if duration is None or duration <= 0:
         return None
-    slot_ticks = 3_000_000_000
-    occupied_slots = 0
+    departures = []
     for row in entries:
         mask = running_day_mask(row.get('运行日掩码', row.get('时刻表_运行日掩码')))
         if mask is None:
@@ -385,9 +404,5 @@ def weekly_vehicle_average(entries, duration_tick):
         tick = departure_tick(row)
         if tick is None:
             return None
-        for day in range(7):
-            if mask & (1 << day):
-                start = (day * 288 + tick // slot_ticks) % 2016
-                end = (day * 288 + (tick + duration) // slot_ticks) % 2016
-                occupied_slots += max(0, end - start)
-    return ((occupied_slots << 10) // 2016) / 1024
+        departures.append((mask, tick))
+    return weekly_vehicle_slots(departures, duration)[1] / 1024

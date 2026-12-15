@@ -241,6 +241,9 @@ def _schedule_groups(departures):
 
 
 def _vehicle_average(row, departures):
+    if integer(row.get("Cimod环行班表")):
+        value = weekly_vehicle_average(departures, row.get("单程时间_tick")) if departures else 0
+        return value, "按 Cimod 环行班表的实际发车时刻和全程时间计算周平均车辆需求。"
     cached = optional_integer(row.get("平均车辆需求数_缓存_fixed"))
     masks = [running_day_mask(dep.get("运行日掩码")) for dep in departures]
     unknown = sum(mask is None for mask in masks)
@@ -364,6 +367,8 @@ def load_session(export_dir: Path, tag: str, catalog_dir: Path | None = None) ->
         converted_km = number(raw.get("折算里程", raw.get("线路长度"))) / LINE_LENGTH_SCALE
         duration = duration_minutes(raw)
         deps = departures_by_line.get(key, [])
+        if integer(raw.get("Cimod环行班表")):
+            deps = [dict(dep, native_operating_day=True) for dep in deps]
         metrics = _line_metrics(raw, deps, day_bit, map_km)
         day_groups, groups, schedules = _schedule_groups(deps)
         # Presentation only: retain original groups/rows for calculations and exports.

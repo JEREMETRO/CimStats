@@ -7,7 +7,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from cimod_timetable import export_line_directional, read_directional_timetables
+from cimod_timetable import (export_line_directional, native_tables, read_directional_timetables,
+                             single_depot_tables)
 from parse_events import ProgressReporter
 from line_duration import frame_duration_from_time_speed, vehicle_duration_ticks
 
@@ -260,26 +261,15 @@ def duration_segment_distance(line, stop_index):
     return max(0, int(vector_distance))
 
 
-def timetable_needed_vehicles(line, duration):
+def timetable_needed_vehicles(line, duration, *, tables=None):
     """Mirror LinePanel.CalculateNeededVehicles' 7-day, 5-minute buffer."""
     if duration <= 0:
         return 0
-    slot_ticks = 3_000_000_000  # five in-game minutes
-    buffer = [0] * 2016
-    for day in range(7):
-        for timetable in array_values(field(line, "m_timeTables")):
-            active_days = int(field(timetable, "m_activeDays") or 0)
-            if not (active_days & (1 << day)):
-                continue
-            for row in array_values(field(timetable, "m_rows")):
-                departure = int(field(row, "m_departure") or 0)
-                # SelectionPanel.CalculateNeededVehicles wraps both endpoints
-                # into the seven-day buffer before walking start < end.
-                start = (day * 288 + departure // slot_ticks) % 2016
-                end = (day * 288 + (departure + duration) // slot_ticks) % 2016
-                for slot in range(start, end):
-                    buffer[slot] += 1
-    return max(buffer) if buffer else 0
+    from line_schedule import weekly_vehicle_slots
+    if tables is None:
+        tables = native_tables(line, field, array_values)
+    rows = ((table.days, tick) for table in tables for tick in table.ticks)
+    return weekly_vehicle_slots(rows, duration)[0]
 
 
 def can_stop_here_serialized(stop_data, *, waypoint_flags=None):
@@ -580,8 +570,8 @@ def history_rows(root, reporter=None, total=None):
     return rows, summaries, core_names
 
 
-def workload_counts(root, lines):
-    """Count rows from array lengths/ring positions, without extracting values."""
+def workload_counts(root, lines, service_tables):
+    """Count the rows to be emitted, using the same resolved schedules as the export."""
     start, current = field(root, 'm_simulationStart'), field(root, 'm_simulationTime')
     def as_hour(value):
         return dt.datetime(value.Year, value.Month, value.Day, value.Hour) if value is not None else dt.datetime.min
@@ -601,11 +591,7 @@ def workload_counts(root, lines):
             length = int(values.Length)
             valid = length if elapsed >= length else min(position + 1, length)
             history_count += valid - int(0 <= position < valid) + 1
-    departures = 0
-    for line in lines:
-        for timetable in array_values(field(line, 'm_timeTables')):
-            rows = field(timetable, 'm_rows')
-            departures += int(rows.Length) if rows is not None else 0
+    departures = sum(len(table.ticks) for tables, _ in service_tables for table in tables)
     return dict(event='workload', line_count=len(lines), history_rows=history_count,
                 departure_count=departures)
 
@@ -676,12 +662,22 @@ def company_rows(root):
     return players, companies, vehicle_types
 
 
-def saved_directional_timetables():
+def saved_directional_timetables(root):
+    from map_name_source import read_save_map_name
     try:
-        return read_directional_timetables(SAVE)
+        clock = field(root, 'm_simulationTime')
+        return read_directional_timetables(SAVE, map_name=read_save_map_name(SAVE).raw_reference or None,
+                                           save_ticks=int(clock.Ticks) if clock is not None else None)
     except (OSError, ValueError) as exc:
         print(f"Cimod timetable extension: {exc}", flush=True)
         return {}
+
+
+def reporting_tables(line, schedules):
+    original = tuple(native_tables(line, field, array_values))
+    fine = single_depot_tables(schedules, line, field, array_values,
+                               same_object=System.Object.ReferenceEquals, original=original)
+    return (original, False) if fine is None else (fine, True)
 
 
 def saved_line_duration(line):
@@ -731,8 +727,8 @@ def export_native_line_facts():
 
     source_digest = save_fingerprint(SAVE)
     root, _ = load_root()
-    directional_timetables = saved_directional_timetables()
-    frame_span = saved_rule_frame_duration(root) if directional_timetables else 0
+    directional_timetables = saved_directional_timetables(root)
+    frame_span = saved_rule_frame_duration(root) if any(t.secondary_depot_id for t in directional_timetables.values()) else 0
     transport = field(root, "m_transportManagerData")
     line = field(transport, "m_firstLine")
     rows = {}
@@ -804,7 +800,9 @@ def main():
         number = int(field(line, "m_number") or 0)
         lines.append((line, mode, number))
         line = field(line, "m_nextLine")
-    workload = workload_counts(root, [line for line, _, _ in lines])
+    directional_timetables = saved_directional_timetables(root)
+    service_tables = [reporting_tables(line, directional_timetables) for line, _, _ in lines]
+    workload = workload_counts(root, lines, service_tables)
     reporter.emit(workload)
     reporter.start('lines')
 
@@ -854,8 +852,7 @@ def main():
         for mode in ("公交", "单轨列车", "地铁", "无轨电车", "有轨电车", "水上巴士"):
             row[f"车辆总数_{mode}"] = known.get(mode, 0)
 
-    directional_timetables = saved_directional_timetables()
-    frame_span = saved_rule_frame_duration(root) if directional_timetables else 0
+    frame_span = saved_rule_frame_duration(root) if any(t.secondary_depot_id for t in directional_timetables.values()) else 0
     directional_rows = {}
     line_rows = []
     vehicle_rows = []
@@ -876,7 +873,7 @@ def main():
         owner_id = owner_info["玩家ID"] if owner_info else ""
         identity = int(field(line, "m_objectID") or 0)
         vehicles = array_values(field(line, "m_vehicles"))
-        timetables = array_values(field(line, "m_timeTables"))
+        timetables, fine = service_tables[line_index]
         stops = array_values(field(line, "m_stops"))
         # Raw map mileage is the sum of referenced RoadData lengths, excluding
         # each station path's terminal connector.
@@ -891,8 +888,10 @@ def main():
         runtime_duration = saved_line_duration(line)
         # Rebuilding converted mileage may refresh paths through GetQuickPosition.
         runtime_length = calculate_segment_length_sum(line) or map_length
-        runtime_top = timetable_needed_vehicles(line, runtime_duration or 0)
-        if runtime_top <= 0:
+        runtime_top = timetable_needed_vehicles(line, runtime_duration or 0, tables=timetables)
+        if fine and timetables and (runtime_duration is None or runtime_duration <= 0):
+            runtime_top = None
+        elif not fine and runtime_top <= 0:
             runtime_top = int(field(line, "m_vehiclesNeededTop") or 0)
         directional = export_line_directional(directional_timetables, line, field, array_values,
                                               can_stop_here_serialized,
@@ -916,10 +915,10 @@ def main():
             "客流_累计": int(field(line, "m_totalTransported") or 0),
             "配车数": len(vehicles), "最大配车数": runtime_top,
             "时刻表数": len(timetables), "站点数": len(stops),
-            "发车间隔_tick": int(field(timetables[0], "m_interval") or 0) if timetables else 0,
-            "发车间隔": duration_text(field(timetables[0], "m_interval")) if timetables else "",
-            "首班_tick": int(field(timetables[0], "m_startTime") or 0) if timetables else 0,
-            "末班_tick": int(field(timetables[0], "m_endTime") or 0) if timetables else 0,
+            "发车间隔_tick": timetables[0].interval if timetables else 0,
+            "发车间隔": duration_text(timetables[0].interval) if timetables else "",
+            "首班_tick": timetables[0].start if timetables else 0,
+            "末班_tick": timetables[0].end if timetables else 0,
             "地图里程": map_length,
             "折算里程": runtime_length,
             # Keep the legacy key in the CSV for older audit scripts; the
@@ -933,6 +932,7 @@ def main():
             "对象ID": identity,
             "平均车辆需求数_缓存_fixed": int(field(line, "m_vehiclesNeededAvg")) if field(line, "m_vehiclesNeededAvg") is not None else "",
             "线路车库名称": (field(depot, "m_name") or "") if depot is not None else "",
+            "Cimod环行班表": int(fine),
         })
         for slot, lv in enumerate(vehicles, 1):
             dv = field(lv, "m_depotVehicle")
@@ -952,34 +952,29 @@ def main():
                 "末段距离": int(field(lv, "m_lastDistance") or 0),
             })
         for ti, tt in enumerate(timetables, 1):
-            rows = array_values(field(tt, "m_rows"))
             timetable_rows.append({
                 "公司序号": owner_index if owner_index is not None else "", "玩家ID": owner_id,
                 "公司名称": owner_name, "线路类型": mode, "线路号": number, "时刻表序号": ti,
-                "运行日掩码": int(field(tt, "m_activeDays") or 0),
-                "开始_tick": int(field(tt, "m_startTime") or 0), "开始": duration_text(field(tt, "m_startTime")),
-                "结束_tick": int(field(tt, "m_endTime") or 0), "结束": duration_text(field(tt, "m_endTime")),
-                "间隔_tick": int(field(tt, "m_interval") or 0), "间隔": duration_text(field(tt, "m_interval")),
-                "首选车型": int(field(tt, "m_preferSize") or 0),
-                "列车配置": int(field(tt, "m_trainConfiguration") or 0),
-                "发班记录数": len(rows),
+                "运行日掩码": tt.days,
+                "开始_tick": tt.start, "开始": duration_text(tt.start),
+                "结束_tick": tt.end, "结束": duration_text(tt.end),
+                "间隔_tick": tt.interval, "间隔": duration_text(tt.interval),
+                "首选车型": tt.size, "列车配置": tt.configuration,
+                "发班记录数": len(tt.ticks),
             })
-            for ri, rr in enumerate(rows, 1):
-                departure = field(rr, "m_departure")
+            for ri, departure in enumerate(tt.ticks, 1):
                 row_rows.append({
                     "公司序号": owner_index if owner_index is not None else "", "玩家ID": owner_id,
                     "公司名称": owner_name, "线路类型": mode, "线路号": number, "时刻表序号": ti,
-                    "时刻表_运行日掩码": int(field(tt, "m_activeDays") or 0),
-                    "时刻表_首选车型": int(field(tt, "m_preferSize") or 0),
+                    "时刻表_运行日掩码": tt.days,
+                    "时刻表_首选车型": tt.size,
                     "发班序号": ri, "发班_tick": int(departure or 0),
                     "发班时间": duration_text(departure),
                 })
         line_schedule_summary.append({
             "公司序号": owner_index if owner_index is not None else "", "玩家ID": owner_id,
             "公司名称": owner_name, "线路类型": mode, "线路号": number, "配车数": len(vehicles),
-            "时刻表数": len(timetables), "发班记录总数": sum(
-                len(array_values(field(tt, "m_rows"))) for tt in timetables
-            ),
+            "时刻表数": len(timetables), "发班记录总数": sum(len(tt.ticks) for tt in timetables),
             "对象ID": identity,
         })
         for si, ls in enumerate(stops, 1):
