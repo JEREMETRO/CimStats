@@ -570,8 +570,8 @@ def history_rows(root, reporter=None, total=None):
     return rows, summaries, core_names
 
 
-def workload_counts(root, lines, service_tables):
-    """Count the rows to be emitted, using the same resolved schedules as the export."""
+def workload_counts(root, lines, service_tables=None):
+    """Use resolved schedules for export and native lengths for an unexpanded graph."""
     start, current = field(root, 'm_simulationStart'), field(root, 'm_simulationTime')
     def as_hour(value):
         return dt.datetime(value.Year, value.Month, value.Day, value.Hour) if value is not None else dt.datetime.min
@@ -591,7 +591,14 @@ def workload_counts(root, lines, service_tables):
             length = int(values.Length)
             valid = length if elapsed >= length else min(position + 1, length)
             history_count += valid - int(0 <= position < valid) + 1
-    departures = sum(len(table.ticks) for tables, _ in service_tables for table in tables)
+    if service_tables is None:
+        departures = 0
+        for line in lines:
+            for timetable in array_values(field(line, 'm_timeTables')):
+                rows = field(timetable, 'm_rows')
+                departures += int(rows.Length) if rows is not None else 0
+    else:
+        departures = sum(len(table.ticks) for tables, _ in service_tables for table in tables)
     return dict(event='workload', line_count=len(lines), history_rows=history_count,
                 departure_count=departures)
 

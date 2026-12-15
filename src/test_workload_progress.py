@@ -47,3 +47,12 @@ def test_counts_wrapped_ring_and_ignores_missing_arrays():
 def test_empty_graph_workload_is_zero():
     root = {'m_simulationStart':clock(1), 'm_simulationTime':clock(1)}
     assert counter()(root, []) == dict(event='workload', line_count=0, history_rows=0, departure_count=0)
+
+
+def test_workload_uses_exported_rows_including_an_explicitly_empty_cimod_week():
+    root = {'m_simulationStart': clock(1), 'm_simulationTime': clock(1)}
+    lines = [{'m_timeTables': Array([{'m_rows': Array([1, 2, 3, 4, 5, 6])}])}]
+    count = counter()
+    assert count(root, lines)['departure_count'] == 6
+    assert count(root, lines, [((NS(ticks=(360, 377, 394, 411)),), True)])['departure_count'] == 4
+    assert count(root, lines, [((), True)])['departure_count'] == 0
