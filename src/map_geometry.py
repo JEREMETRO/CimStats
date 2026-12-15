@@ -988,6 +988,14 @@ def _discover_bundles(runtime_data, managed):
     return next((p for p in candidates if p.is_dir() and any(p.rglob('*.bundle'))),None)
 
 
+def snapshot_asset_signature(source, asset_signature):
+    """Version saved service hours in both map caches without expiring ordinary saves."""
+    from cimod_timetable import has_timetable_extension
+    if not has_timetable_extension(source):
+        return asset_signature
+    return hashlib.sha256(b'cimod-fine-timetable-v1\0' + asset_signature.encode('ascii')).hexdigest()
+
+
 class MapGeometryService:
     def __init__(self,cache_dir=None,managed_root=None,runtime_data=None,bundles=None):
         project=runtime_root()
@@ -1032,11 +1040,9 @@ class MapGeometryService:
         """
         _check(cancelled)
         save=FilePath(save_path).resolve()
-        source_hash=_digest(save,cancelled); asset_signature=self._asset_signature(cancelled)
-        from cimod_timetable import has_timetable_extension
-        # Only maps with a saved Cimod timetable can retain the old compatibility rows.
-        schedule_key = '-fine1' if has_timetable_extension(save) else ''
-        key=f'{source_hash}-{asset_signature}{schedule_key}-v{SCHEMA_VERSION}'
+        source_hash=_digest(save,cancelled); catalog_signature=self._asset_signature(cancelled)
+        asset_signature=snapshot_asset_signature(save,catalog_signature)
+        key=f'{source_hash}-{asset_signature}-v{SCHEMA_VERSION}'
         with self._lock:
             snapshot=self._memory.get(key)
         if snapshot is not None:
@@ -1061,7 +1067,7 @@ class MapGeometryService:
                         bundles=str(self.bundles) if self.bundles else None,job=str(job),
                         asset_catalog=str(self.asset_catalog) if self.asset_catalog.is_file() else None,
                         geometry_format='json' if use_disk_cache else 'ndjson',
-                        catalog_cache=str(self.cache_dir/f'assets-v{SCHEMA_VERSION}-{asset_signature}.json'
+                        catalog_cache=str(self.cache_dir/f'assets-v{SCHEMA_VERSION}-{catalog_signature}.json'
                                           if use_disk_cache else job/'assets-cache.json'))
             config_path=job/'config.json'; config_path.write_text(json.dumps(config),encoding='utf-8')
             flags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
@@ -1088,7 +1094,7 @@ class MapGeometryService:
             snapshot=snapshot_from_data(data,source_hash,asset_signature,cancelled,direction_worker_dir=job)
             if _digest(save,cancelled)!=source_hash:
                 raise RuntimeError('Save changed during map extraction')
-            if self._asset_signature(cancelled)!=asset_signature:
+            if self._asset_signature(cancelled)!=catalog_signature:
                 raise RuntimeError('Map assets changed during extraction')
             _check(cancelled)
             if use_disk_cache:

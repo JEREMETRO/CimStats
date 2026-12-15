@@ -118,3 +118,34 @@ def test_workbook_uses_separate_columns_for_distinct_fine_weekdays():
                           {'时刻表_运行日掩码': '28', '发班时间': '06:19'}], columns)
     assert [grouped[day][0]['发班时间'] for day in columns[:4]] == ['06:17', '06:19', '06:19', '06:19']
     assert all(not grouped[day] for day in columns[4:])
+
+
+def test_upgrade_bypasses_legacy_sqlite_and_gzip_then_reuses_fine_snapshot(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+    import gzip
+    import json
+
+    from map_geometry import MapGeometryService, SCHEMA_VERSION, snapshot_asset_signature
+    from map_model import MapSnapshot
+    from map_snapshot_store import load_snapshot, write_snapshot
+
+    cache = tmp_path / 'map-snapshots'
+    cache.mkdir()
+    source = save_fixture(tmp_path)
+    original = tmp_path / 'original.save'
+    original.write_bytes(b'original game' * 10)
+    signature = 'a' * 64
+    assert snapshot_asset_signature(original, signature) == signature
+    old = MapSnapshot(source_hash=sha256(source.read_bytes()).hexdigest(), asset_signature=signature,
+                      schema_version=SCHEMA_VERSION, diagnostics=('legacy',))
+    fine = replace(old, asset_signature=snapshot_asset_signature(source, signature), diagnostics=('fine',))
+    assert len(fine.asset_signature) == 64 and fine.asset_signature != signature
+    monkeypatch.setattr(MapGeometryService, '_asset_signature', lambda self, cancelled: signature)
+    write_snapshot(cache, old)
+    for snapshot in (old, fine):
+        path = cache / f'{snapshot.source_hash}-{snapshot.asset_signature}-v{SCHEMA_VERSION}.json.gz'
+        with gzip.open(path, 'wt', encoding='utf-8') as stream:
+            json.dump(asdict(snapshot), stream)
+    assert load_snapshot(MapGeometryService(cache), source, cache) == fine
+    monkeypatch.setattr(MapGeometryService, 'load', lambda *args, **opts: pytest.fail('missed typed cache'))
+    assert load_snapshot(MapGeometryService(cache), source, cache) == fine

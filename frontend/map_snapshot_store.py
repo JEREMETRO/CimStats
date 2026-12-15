@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from re import fullmatch
 
-from map_geometry import SCHEMA_VERSION, _check, _digest, restore_depot_turnarounds
+from map_geometry import SCHEMA_VERSION, _check, _digest, restore_depot_turnarounds, snapshot_asset_signature
 from map_model import MapSnapshot
 from map_presentation_store import (_ERRORS, _GeometryUnpickler, geometry_bytes,
                                     open_records, read_record, write_records)
@@ -61,7 +61,7 @@ def load_snapshot(service, source, cache, cancelled=None):
         return service.load(source, cancelled, use_disk_cache=True)
     _check(cancelled)
     source_hash = _digest(source, cancelled)
-    asset_signature = service._asset_signature(cancelled)
+    asset_signature = snapshot_asset_signature(source, service._asset_signature(cancelled))
     path = _path(cache, source_hash, asset_signature)
     snapshot = _read(path, source_hash, asset_signature, cancelled)
     if snapshot is not None:
